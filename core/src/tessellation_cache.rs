@@ -163,22 +163,36 @@ impl Measure {
     /// (a flat floor circle's thin line came out dashed). Less squash than that (characters'
     /// animations) counts as none, so animating it doesn't tessellate again.
     pub(crate) fn of(matrix: &ruffle_render::matrix::Matrix) -> Self {
+        Self::of_with_edge_aa(matrix, ruffle_render::tessellator::edge_aa())
+    }
+
+    pub(crate) fn of_with_edge_aa(matrix: &ruffle_render::matrix::Matrix, edge_aa: bool) -> Self {
         let scale_x = f32::abs(matrix.a + matrix.c);
         let scale_y = f32::abs(matrix.b + matrix.d);
         let ruffle = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
-        if !ruffle_render::tessellator::edge_aa() {
+        let safe_ruffle = if ruffle.is_finite() && ruffle > f32::EPSILON {
+            ruffle
+        } else {
+            1.0
+        };
+        if !edge_aa {
             return Self {
-                scale: ruffle,
+                scale: safe_ruffle,
                 stretch: NO_STRETCH,
             };
         }
         let (a, b, c, d) = (matrix.a, matrix.b, matrix.c, matrix.d);
         let det = (a * d - b * c).abs();
         let scale = det.sqrt();
-        if scale < ruffle * 0.05 {
-            // Squashed nearly flat: nothing to see of its edges.
+        if !scale.is_finite()
+            || !ruffle.is_finite()
+            || scale <= f32::EPSILON
+            || det <= f32::EPSILON * f32::EPSILON
+            || scale < ruffle * 0.05
+        {
+            // Collapsed, NaN, or squashed nearly flat: nothing to see of its edges.
             return Self {
-                scale: ruffle,
+                scale: safe_ruffle,
                 stretch: NO_STRETCH,
             };
         }
@@ -187,7 +201,7 @@ impl Measure {
         let spread = (sum * sum - 4.0 * det * det).max(0.0).sqrt();
         let squash = ((sum + spread) / (sum - spread).max(f32::EPSILON)).sqrt();
         let detail = ruffle / scale;
-        let stretch = if squash > 1.3 {
+        let stretch = if squash.is_finite() && squash > 1.3 {
             [
                 (a * a + b * b) / det,
                 (a * c + b * d) / det,
@@ -197,6 +211,12 @@ impl Measure {
         } else {
             [1.0, 0.0, 1.0, detail]
         };
+        if stretch.iter().any(|v| !v.is_finite()) {
+            return Self {
+                scale,
+                stretch: NO_STRETCH,
+            };
+        }
         Self { scale, stretch }
     }
 
@@ -699,5 +719,32 @@ mod tests {
         assert!(!made_alike(&made, &one));
         made_for::pass_on(&again, &made);
         assert!(made_alike(&made, &one));
+    }
+
+    #[test]
+    fn measure_of_handles_zero_and_nan_matrices_safely() {
+        let zero = ruffle_render::matrix::Matrix {
+            a: 0.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            ..Default::default()
+        };
+        let nan = ruffle_render::matrix::Matrix {
+            a: f32::NAN,
+            b: 0.0,
+            c: 0.0,
+            d: f32::INFINITY,
+            ..Default::default()
+        };
+        for edge_aa in [false, true] {
+            let m_zero = Measure::of_with_edge_aa(&zero, edge_aa);
+            assert!(m_zero.scale.is_finite() && m_zero.scale > 0.0);
+            assert!(m_zero.stretch.iter().all(|v| v.is_finite()));
+
+            let m_nan = Measure::of_with_edge_aa(&nan, edge_aa);
+            assert!(m_nan.scale.is_finite() && m_nan.scale > 0.0);
+            assert!(m_nan.stretch.iter().all(|v| v.is_finite()));
+        }
     }
 }

@@ -23,6 +23,20 @@ pub struct ShapeTessellator {
 
 const TESSELLATION_EPSILON: f32 = 0.0000001;
 
+/// Computes a finite flattening tolerance strictly above `f32::EPSILON * f32::EPSILON` so
+/// `lyon_geom` never panics on collapsed (`0`), huge, infinite, or `NaN` Flash transform scales.
+#[inline]
+fn safe_tolerance(base: f32, scale: f32) -> f32 {
+    const MIN_TOLERANCE: f32 = 1e-6;
+    const MAX_TOLERANCE: f32 = 1000.0;
+    let abs = scale.abs();
+    if abs.is_finite() && abs > 0.0 {
+        (base / abs).clamp(MIN_TOLERANCE, MAX_TOLERANCE)
+    } else {
+        base
+    }
+}
+
 /// AQW build: Flash-style edge smoothing (see `edge_aa`), set by the stage quality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -161,12 +175,27 @@ impl ShapeTessellator {
         scale: f32,
         stretch: Stretch,
     ) -> Mesh {
+        let scale = if scale.is_finite() && scale.abs() > TESSELLATION_EPSILON {
+            scale
+        } else {
+            1.0
+        };
+        let stretch = if stretch.iter().all(|v| v.is_finite()) {
+            stretch
+        } else {
+            NO_STRETCH
+        };
         let squash = edge_aa::Squash::new(stretch);
         // AQW build: the scale hairlines get their minimum width from: Ruffle's (the average over
         // both axes). A squashed shape's `scale` is its area's, so with that a hairline was a full
         // pixel even across the squashed direction, where it's usually a third of one (a
         // background's red guide lines, stretched 7x wide, showed up as a stripe).
-        let line_scale = scale * stretch[3];
+        let raw_line_scale = scale * stretch[3];
+        let line_scale = if raw_line_scale.is_finite() && raw_line_scale.abs() > TESSELLATION_EPSILON {
+            raw_line_scale
+        } else {
+            scale
+        };
         // Curves are flattened as finely as Ruffle's own scale asks (a squashed shape's `scale`
         // is its area's, smaller: curves came out coarse).
         let detail = line_scale;
@@ -329,7 +358,7 @@ impl ShapeTessellator {
             let result = match path {
                 DrawPath::Fill { winding_rule, .. } => {
                     // Larger scales require more precise tessellation to avoid artifacts
-                    let tolerance = FillOptions::DEFAULT_TOLERANCE / detail;
+                    let tolerance = safe_tolerance(FillOptions::DEFAULT_TOLERANCE, detail);
                     // A moved outline is wound so its inside is positive (see `centered_fill`).
                     let fill_rule = if centered.is_some() {
                         lyon::path::FillRule::Positive
@@ -363,7 +392,7 @@ impl ShapeTessellator {
                     };
 
                     // Larger scales require more precise tessellation to avoid artifacts
-                    let tolerance = StrokeOptions::DEFAULT_TOLERANCE / detail;
+                    let tolerance = safe_tolerance(StrokeOptions::DEFAULT_TOLERANCE, detail);
                     let mut stroke_options = StrokeOptions::default()
                         .with_line_width(width)
                         .with_tolerance(tolerance)
@@ -419,8 +448,10 @@ impl ShapeTessellator {
                                 );
                                 let _ = self.fill_tess.tessellate_path(
                                     part,
-                                    &FillOptions::default()
-                                        .with_tolerance(FillOptions::DEFAULT_TOLERANCE / detail),
+                                    &FillOptions::default().with_tolerance(safe_tolerance(
+                                        FillOptions::DEFAULT_TOLERANCE,
+                                        detail,
+                                    )),
                                     &mut builder,
                                 );
                             }
@@ -878,11 +909,11 @@ mod edge_aa {
 
     /// Half a pixel at the scale the shape is tessellated at, and the flattening tolerance.
     fn sizes(scale: f32) -> Option<(f32, f32)> {
-        let half = 0.5;
-        (scale.abs() > 1e-7).then(|| {
+        let abs = scale.abs();
+        (abs.is_finite() && abs > 1e-7).then(|| {
             (
-                half / scale.abs(),
-                FillOptions::DEFAULT_TOLERANCE / scale.abs(),
+                0.5 / abs,
+                super::safe_tolerance(FillOptions::DEFAULT_TOLERANCE, abs),
             )
         })
     }
@@ -2934,5 +2965,62 @@ impl StrokeVertexConstructor<Vertex> for RuffleVertexCtor {
             y: vertex.position().y,
             color: self.color,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::null::NullBitmapSource;
+    use crate::shape_utils::{DrawCommand, FillRule};
+
+    #[test]
+    fn tessellate_survives_zero_nan_inf_and_huge_scales() {
+        let fill_style = swf::FillStyle::Color(swf::Color::RED);
+        let line_style = swf::LineStyle::new().with_width(swf::Twips::from_pixels(2.0));
+        let curve_cmds = vec![
+            DrawCommand::MoveTo(swf::Point::ZERO),
+            DrawCommand::QuadraticCurveTo {
+                control: swf::Point::from_pixels(10.0, 20.0),
+                anchor: swf::Point::from_pixels(20.0, 0.0),
+            },
+            DrawCommand::LineTo(swf::Point::ZERO),
+        ];
+        let edge_cases = [
+            (0.0, NO_STRETCH),
+            (f32::NAN, [1.0, 0.0, 1.0, f32::NAN]),
+            (f32::INFINITY, [1.0, 0.0, 1.0, f32::INFINITY]),
+            (1e20, [1.0, 0.0, 1.0, 1e20]),
+        ];
+
+        let prev = edge_mode();
+        set_edge_mode(EdgeMode::Soft);
+        let mut tess = ShapeTessellator::new();
+        for (scale, stretch) in edge_cases {
+            let shape = DistilledShape {
+                paths: vec![
+                    DrawPath::Fill {
+                        style: &fill_style,
+                        commands: curve_cmds.clone(),
+                        winding_rule: FillRule::EvenOdd,
+                    },
+                    DrawPath::Stroke {
+                        style: &line_style,
+                        commands: curve_cmds.clone(),
+                        is_closed: true,
+                    },
+                ],
+                shape_bounds: swf::Rectangle {
+                    x_min: swf::Twips::ZERO,
+                    x_max: swf::Twips::from_pixels(20.0),
+                    y_min: swf::Twips::ZERO,
+                    y_max: swf::Twips::from_pixels(20.0),
+                },
+                edge_bounds: Default::default(),
+                id: 1,
+            };
+            let _mesh = tess.tessellate_shape_stretched(shape, &NullBitmapSource, scale, stretch);
+        }
+        set_edge_mode(prev);
     }
 }
