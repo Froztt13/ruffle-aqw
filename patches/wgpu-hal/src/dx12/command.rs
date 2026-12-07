@@ -123,10 +123,14 @@ impl super::CommandEncoder {
     /// AQW build: keeps a few emptied recording buffers for reuse. Only small ones and only
     /// a few per encoder: wgpu-core keeps hundreds of encoders around, and buffers only grow,
     /// so keeping many (or big ones) added up to gigabytes over a session.
-    fn recycle_ops(&mut self, mut ops: Vec<super::record::Op>) {
+    fn recycle_ops(&mut self, mut ops: super::record::RecordedOps) {
         const KEEP: usize = 4;
         const MAX_CAPACITY: usize = 256;
-        if self.free_ops.len() < KEEP && ops.capacity() <= MAX_CAPACITY {
+        const MAX_BARRIERS_CAPACITY: usize = 64;
+        if self.free_ops.len() < KEEP
+            && ops.ops_capacity() <= MAX_CAPACITY
+            && ops.barriers_capacity() <= MAX_BARRIERS_CAPACITY
+        {
             ops.clear();
             self.free_ops.push(ops);
         }
@@ -484,7 +488,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             return Ok(());
         }
-        let mut merged = Vec::with_capacity(4);
+        let mut merged: smallvec::SmallVec<[super::CommandBuffer; 4]> = smallvec::SmallVec::new();
         let mut open: Option<(
             Direct3D12::ID3D12GraphicsCommandList,
             super::record::ReplayState,
@@ -516,7 +520,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 raw: super::CommandBufferRaw::Native(list),
             });
         }
-        *command_buffers = merged;
+        // Turu (R4): reuse `command_buffers`'s existing capacity instead of replacing it with a
+        // fresh small `Vec`.
+        command_buffers.extend(merged);
         Ok(())
     }
 

@@ -1035,7 +1035,7 @@ pub struct CommandEncoder {
     list: Option<record::Recorder>,
     free_lists: Vec<Direct3D12::ID3D12GraphicsCommandList>,
     /// AQW build: emptied recording buffers, reused to avoid reallocating.
-    free_ops: Vec<Vec<record::Op>>,
+    free_ops: Vec<record::RecordedOps>,
     pass: PassState,
     temp: Temp,
 
@@ -1066,7 +1066,7 @@ pub struct CommandBuffer {
 /// AQW build: a real command list, or calls recorded for one (see `record`).
 enum CommandBufferRaw {
     Native(Direct3D12::ID3D12GraphicsCommandList),
-    Recorded(Vec<record::Op>),
+    Recorded(record::RecordedOps),
 }
 
 impl fmt::Debug for CommandBufferRaw {
