@@ -323,12 +323,13 @@ impl TexturePool {
             return;
         };
         let budget = idle_budget(integrated);
-        let mut sizes: Vec<(u64, TextureKey, u64)> = self
+        // Turu (R6): sum idle bytes without allocating; only collect + sort size buckets when
+        // over budget.
+        let mut total: u64 = self
             .pools
             .iter()
-            .map(|(key, (pool, last_used))| (*last_used, *key, idle_bytes(key, pool)))
-            .collect();
-        let mut total: u64 = sizes.iter().map(|(_, _, bytes)| bytes).sum();
+            .map(|(key, (pool, _))| idle_bytes(key, pool))
+            .sum();
         if budget != 0 {
             // What the other pools keep idle comes out of this pool's share.
             let others: u64 = POOL_IDLE
@@ -342,6 +343,11 @@ impl TexturePool {
                 .unwrap_or(0);
             let allowed = budget.saturating_sub(others);
             if total > allowed {
+                let mut sizes: Vec<(u64, TextureKey, u64)> = self
+                    .pools
+                    .iter()
+                    .map(|(key, (pool, last_used))| (*last_used, *key, idle_bytes(key, pool)))
+                    .collect();
                 sizes.sort_unstable_by_key(|(last_used, _, _)| *last_used);
                 // Sizes the last two frames used are kept whatever the limit: a crowded
                 // scene that really reuses more than the limit every frame keeps all of it

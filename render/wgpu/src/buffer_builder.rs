@@ -76,6 +76,31 @@ impl BufferBuilder {
         Ok((start as wgpu::BufferAddress)..(self.inner.len() as wgpu::BufferAddress))
     }
 
+    /// Turu (R6): like [`Self::add_strided`], streaming converted elements directly into the
+    /// backing byte buffer without collecting an intermediate `Vec`.
+    pub fn add_strided_iter<T: NoUninit>(
+        &mut self,
+        iter: impl ExactSizeIterator<Item = T>,
+    ) -> Result<Range<wgpu::BufferAddress>, BufferFull> {
+        let elem_size = std::mem::size_of::<T>();
+        let start = self.inner.len().next_multiple_of(elem_size.max(1));
+        let Some(byte_len) = iter.len().checked_mul(elem_size) else {
+            return Err(BufferFull);
+        };
+        let Some(end) = start.checked_add(byte_len) else {
+            return Err(BufferFull);
+        };
+        if end as u64 > self.limit {
+            return Err(BufferFull);
+        }
+        self.inner.reserve(end - self.inner.len());
+        self.inner.resize(start, 0);
+        for item in iter {
+            self.inner.extend_from_slice(bytemuck::bytes_of(&item));
+        }
+        Ok((start as wgpu::BufferAddress)..(self.inner.len() as wgpu::BufferAddress))
+    }
+
     /// AQW build: the bytes added so far (see `crate::arena`).
     pub fn bytes(&self) -> &[u8] {
         &self.inner

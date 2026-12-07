@@ -1487,7 +1487,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     continue;
                 };
                 keys[index] = Some(key);
-                if let Some(cached) = cache.lookup(key, candidate.rect.width, candidate.rect.height)
+                if let Some(cached) =
+                    cache.lookup(key, candidate.rect.width, candidate.rect.height, started)
                 {
                     crate::perf_counters::inc(crate::perf_counters::ATLAS_HIT);
                     let placement = AtlasPlacement {
@@ -1797,16 +1798,20 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             height,
         });
         crate::perf_counters::inc(crate::perf_counters::ATLAS_PAGES);
+        let mut cache = keep.then(|| (self.texture_pool.layer_cache(), std::time::Instant::now()));
         for (index, rect, slot_x, slot_y) in layers {
             // AQW build: a kept page's layers are found again by the next pictures.
-            if keep && let Some(key) = self.atlas.keys[index] {
-                self.texture_pool.layer_cache().insert(
+            if let Some((cache, now)) = cache.as_mut()
+                && let Some(key) = self.atlas.keys[index]
+            {
+                cache.insert(
                     key,
                     page.clone(),
                     slot_x,
                     slot_y,
                     rect.width,
                     rect.height,
+                    *now,
                 );
             }
             self.atlas.placements[index] = Some(AtlasPlacement {
