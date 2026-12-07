@@ -44,6 +44,10 @@ impl CommandBuffer {
 impl crate::CommandEncoder for CommandBuffer {
     type A = Api;
 
+    // Turu: noop backend ignores transitions and has no per-pass state to split.
+    const HAS_TRANSITION_BARRIERS: bool = false;
+    const CAN_SHARE_RENDER_PASS_COMMAND_BUFFER: bool = true;
+
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> DeviceResult<()> {
         assert!(self.commands.is_empty());
         Ok(())
@@ -352,5 +356,27 @@ impl Command {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandBuffer;
+    use crate::{CommandEncoder as _, StateTransition};
+
+    #[test]
+    fn noop_encoder_reports_no_transition_barriers_and_shares_render_cb() {
+        assert!(!CommandBuffer::HAS_TRANSITION_BARRIERS);
+        assert!(CommandBuffer::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER);
+        let encoder = CommandBuffer::new();
+        let bufs = [StateTransition {
+            from: wgt::BufferUses::STORAGE_READ_WRITE,
+            to: wgt::BufferUses::VERTEX,
+        }];
+        let texs = [StateTransition {
+            from: wgt::TextureUses::COLOR_TARGET,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(!encoder.needs_transition_barriers(bufs.into_iter(), texs.into_iter()));
     }
 }

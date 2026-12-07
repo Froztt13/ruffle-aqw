@@ -283,6 +283,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.spare_buffers.give_back(command_buffers);
     }
 
+    // Turu: GLES only emits barriers when `MEMORY_BARRIERS` is supported and a resource
+    // transitions out of a writable storage usage. Keep this in sync with `transition_buffers`
+    // and `transition_textures` below so `wgpu-core` skips opening empty Pre-Pass buffers.
+    fn needs_transition_barriers<B, T>(&self, buffers: B, textures: T) -> bool
+    where
+        B: Iterator<Item = crate::StateTransition<wgt::BufferUses>>,
+        T: Iterator<Item = crate::StateTransition<wgt::TextureUses>>,
+    {
+        gles_needs_transition_barriers(self.private_caps, buffers, textures)
+    }
+
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
     where
         T: Iterator<Item = crate::BufferBarrier<'a, super::Buffer>>,
@@ -1347,5 +1358,101 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _intersection_group_data: crate::PipelineGroupData<super::Buffer>,
     ) {
         unimplemented!()
+    }
+}
+
+fn gles_needs_transition_barriers<B, T>(
+    private_caps: super::PrivateCapabilities,
+    mut buffers: B,
+    mut textures: T,
+) -> bool
+where
+    B: Iterator<Item = crate::StateTransition<wgt::BufferUses>>,
+    T: Iterator<Item = crate::StateTransition<wgt::TextureUses>>,
+{
+    if !private_caps.contains(super::PrivateCapabilities::MEMORY_BARRIERS) {
+        return false;
+    }
+    if buffers.any(|usage| usage.from.contains(wgt::BufferUses::STORAGE_READ_WRITE)) {
+        return true;
+    }
+    textures.any(|usage| {
+        usage
+            .from
+            .intersects(wgt::TextureUses::STORAGE_READ_WRITE | wgt::TextureUses::STORAGE_WRITE_ONLY)
+            && !usage.to.is_empty()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gles_needs_transition_barriers;
+    use crate::{gles::PrivateCapabilities, StateTransition};
+
+    #[test]
+    fn skips_barriers_without_memory_barriers_cap() {
+        let bufs = [StateTransition {
+            from: wgt::BufferUses::STORAGE_READ_WRITE,
+            to: wgt::BufferUses::VERTEX,
+        }];
+        let texs = [StateTransition {
+            from: wgt::TextureUses::STORAGE_READ_WRITE,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(!gles_needs_transition_barriers(
+            PrivateCapabilities::empty(),
+            bufs.into_iter(),
+            texs.into_iter(),
+        ));
+    }
+
+    #[test]
+    fn skips_non_storage_transitions() {
+        let bufs = [StateTransition {
+            from: wgt::BufferUses::COPY_DST,
+            to: wgt::BufferUses::VERTEX | wgt::BufferUses::UNIFORM,
+        }];
+        let texs = [StateTransition {
+            from: wgt::TextureUses::COLOR_TARGET,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(!gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            bufs.into_iter(),
+            texs.into_iter(),
+        ));
+    }
+
+    #[test]
+    fn requires_barriers_for_writable_storage_transitions() {
+        let buf_rw = [StateTransition {
+            from: wgt::BufferUses::STORAGE_READ_WRITE,
+            to: wgt::BufferUses::VERTEX,
+        }];
+        assert!(gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            buf_rw.into_iter(),
+            core::iter::empty(),
+        ));
+
+        let tex_wo = [StateTransition {
+            from: wgt::TextureUses::STORAGE_WRITE_ONLY,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            core::iter::empty(),
+            tex_wo.into_iter(),
+        ));
+
+        let tex_empty_to = [StateTransition {
+            from: wgt::TextureUses::STORAGE_WRITE_ONLY,
+            to: wgt::TextureUses::empty(),
+        }];
+        assert!(!gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            core::iter::empty(),
+            tex_empty_to.into_iter(),
+        ));
     }
 }

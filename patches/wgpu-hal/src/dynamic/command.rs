@@ -6,7 +6,7 @@ use crate::{
     BufferTextureCopy, BuildAccelerationStructureDescriptor, ColorAttachment, CommandEncoder,
     ComputePassDescriptor, DepthStencilAttachment, DeviceError, DynRayTracingPipeline, Label,
     MemoryRange, PassTimestampWrites, RayTracingPassDescriptor, Rect, RenderPassDescriptor,
-    TextureBarrier, TextureCopy,
+    StateTransition, TextureBarrier, TextureCopy,
 };
 
 use super::{
@@ -29,6 +29,19 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
         &mut self,
         command_buffers: &mut Vec<Box<dyn DynCommandBuffer>>,
     ) -> Result<(), DeviceError>;
+
+    /// Turu: see [`CommandEncoder::HAS_TRANSITION_BARRIERS`].
+    fn has_transition_barriers(&self) -> bool;
+
+    /// Turu: see [`CommandEncoder::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER`].
+    fn can_share_render_pass_command_buffer(&self) -> bool;
+
+    /// Turu: see [`CommandEncoder::needs_transition_barriers`].
+    fn needs_transition_barriers(
+        &self,
+        buffers: &mut dyn Iterator<Item = StateTransition<wgt::BufferUses>>,
+        textures: &mut dyn Iterator<Item = StateTransition<wgt::TextureUses>>,
+    ) -> bool;
 
     unsafe fn transition_buffers(&mut self, barriers: &[BufferBarrier<'_, dyn DynBuffer>]);
     unsafe fn transition_textures(&mut self, barriers: &[TextureBarrier<'_, dyn DynTexture>]);
@@ -281,6 +294,22 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
             })
             .collect();
         result
+    }
+
+    fn has_transition_barriers(&self) -> bool {
+        C::HAS_TRANSITION_BARRIERS
+    }
+
+    fn can_share_render_pass_command_buffer(&self) -> bool {
+        C::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER
+    }
+
+    fn needs_transition_barriers(
+        &self,
+        buffers: &mut dyn Iterator<Item = StateTransition<wgt::BufferUses>>,
+        textures: &mut dyn Iterator<Item = StateTransition<wgt::TextureUses>>,
+    ) -> bool {
+        C::needs_transition_barriers(self, buffers, textures)
     }
 
     unsafe fn transition_buffers(&mut self, barriers: &[BufferBarrier<'_, dyn DynBuffer>]) {

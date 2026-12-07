@@ -48,6 +48,12 @@ impl CommandBufferTextureMemoryActions {
         self.discards.push(discard);
     }
 
+    /// Turu: whether any surfaces were discarded earlier in this command encoder and might
+    /// need a Pre-Pass initialization fixup if read by a later pass.
+    pub(crate) fn has_discards(&self) -> bool {
+        !self.discards.is_empty()
+    }
+
     // Registers a TextureInitTrackerAction.
     // Returns previously discarded surface that need to be initialized *immediately* now.
     // Only returns a non-empty list if action is MemoryInitKind::NeedsInitializedMemory.

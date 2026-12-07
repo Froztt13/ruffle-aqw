@@ -1656,6 +1656,33 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// dynamic wrapper skips it entirely).
     const MERGES_COMMAND_BUFFERS: bool = false;
 
+    /// Turu: whether [`Self::transition_buffers`] or [`Self::transition_textures`] can ever emit
+    /// commands on this backend. When `false`, `wgpu-core` skips collecting HAL barriers and
+    /// opening a Pre-Pass command buffer purely for resource transitions.
+    const HAS_TRANSITION_BARRIERS: bool = true;
+
+    /// Turu: whether consecutive render passes that require no Pre-Pass work (no transition
+    /// barriers, discard fixups, query resets, or indirect draw validation) may share a single
+    /// open command buffer instead of closing and opening one per pass.
+    ///
+    /// Only valid when [`Self::HAS_TRANSITION_BARRIERS`] is `false` and `begin_render_pass`
+    /// resets all per-pass encoder state cleanly.
+    const CAN_SHARE_RENDER_PASS_COMMAND_BUFFER: bool = false;
+
+    /// Turu: whether this encoder emits any commands for the given resource transitions.
+    ///
+    /// Backends that ignore most transitions (such as GLES, which only synchronizes storage
+    /// writes) override this so `wgpu-core` can skip opening an empty Pre-Pass command buffer.
+    fn needs_transition_barriers<B, T>(&self, buffers: B, textures: T) -> bool
+    where
+        B: Iterator<Item = StateTransition<wgt::BufferUses>>,
+        T: Iterator<Item = StateTransition<wgt::TextureUses>>,
+    {
+        let mut buffers = buffers;
+        let mut textures = textures;
+        Self::HAS_TRANSITION_BARRIERS && (buffers.next().is_some() || textures.next().is_some())
+    }
+
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
     where
         T: Iterator<Item = BufferBarrier<'a, <Self::A as Api>::Buffer>>;

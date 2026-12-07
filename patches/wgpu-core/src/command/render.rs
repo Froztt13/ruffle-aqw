@@ -2302,17 +2302,37 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
+    // Turu (R1b): when the backend never emits transition barriers and resets per-pass state
+    // cleanly (Metal, Noop), and this pass cannot trigger any Pre-Pass work (no prior discards,
+    // no queries, no indirect draw validation), keep consecutive render passes in the same open
+    // command buffer instead of closing and opening one per pass.
+    let share_command_buffer = parent_state
         .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+        .raw
+        .can_share_render_pass_command_buffer()
+        && !parent_state.texture_memory_actions.has_discards()
+        && occlusion_query_set.is_none()
+        && timestamp_writes.is_none()
+        && device.indirect_validation.is_none();
+
+    let raw_encoder = if share_command_buffer {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        // We automatically keep extending command buffers over time, and because
+        // we want to insert a command buffer _before_ what we're about to record,
+        // we need to make sure to close the previous one.
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2713,12 +2733,30 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        if !share_command_buffer {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    if share_command_buffer {
+        debug_assert!(
+            pending_discard_init_fixups.is_empty(),
+            "shared render pass command buffer unexpectedly produced discard init fixups"
+        );
+        debug_assert!(
+            pending_query_resets.is_empty(),
+            "shared render pass command buffer unexpectedly produced query resets"
+        );
+        tracker.buffers.set_from_usage_scope(&scope.buffers);
+        tracker.textures.set_from_usage_scope(&scope.textures);
+        tracker.buffers.clear_transitions();
+        tracker.textures.clear_transitions();
+        return Ok(());
+    }
 
     // AQW build: a "Pre Pass" command buffer used to be opened before every render pass, even
     // when it ended up empty. Ruffle records thousands of passes per frame in crowded AQW

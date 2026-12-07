@@ -769,7 +769,9 @@ impl InnerCommandEncoder {
     /// If the command encoder was already open, does nothing.
     ///
     /// In both cases, returns a reference to the raw encoder.
-    fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+    pub(super) fn open_if_closed(
+        &mut self,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_open {
             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
             unsafe { self.raw.begin_encoding(hal_label) }
@@ -1059,14 +1061,35 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
         label: Option<&str>,
     ) -> Result<bool, DeviceError> {
+        // Turu (R1a): skip allocating HAL barriers and opening an empty Pre-Pass command buffer
+        // when the backend emits no commands for these transitions (Metal, Noop, and GLES for
+        // non-storage transitions).
+        if !encoder.raw.has_transition_barriers() {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return Ok(false);
+        }
+        let buf_pending = base.buffers.pending_transitions();
+        let tex_pending = base.textures.pending_transitions();
+        if buf_pending.is_empty() && tex_pending.is_empty() {
+            return Ok(false);
+        }
+        let mut buf_iter = buf_pending.iter().map(|p| p.usage.clone());
+        let mut tex_iter = tex_pending.iter().map(|p| p.usage.clone());
+        if !encoder
+            .raw
+            .needs_transition_barriers(&mut buf_iter, &mut tex_iter)
+        {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return Ok(false);
+        }
+
         let buffer_barriers = base
             .buffers
             .drain_transitions(snatch_guard)
             .collect::<Vec<_>>();
         let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
-        if buffer_barriers.is_empty() && transitions.is_empty() {
-            return Ok(false);
-        }
         let texture_barriers = transitions
             .into_iter()
             .enumerate()
@@ -1086,6 +1109,25 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("drain_barriers");
+
+        // Turu (R1a): avoid collecting HAL barrier vectors when the backend ignores them.
+        if !raw.has_transition_barriers() {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return;
+        }
+        let buf_pending = base.buffers.pending_transitions();
+        let tex_pending = base.textures.pending_transitions();
+        if buf_pending.is_empty() && tex_pending.is_empty() {
+            return;
+        }
+        let mut buf_iter = buf_pending.iter().map(|p| p.usage.clone());
+        let mut tex_iter = tex_pending.iter().map(|p| p.usage.clone());
+        if !raw.needs_transition_barriers(&mut buf_iter, &mut tex_iter) {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return;
+        }
 
         let buffer_barriers = base
             .buffers
