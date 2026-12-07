@@ -926,6 +926,9 @@ pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
     if !GL_HELD.with(std::cell::Cell::get) {
         wgpu_core::aqw_flush_encoder_drops();
     }
+    // Turu (R3): drop excess pooled command encoders (Vulkan VkCommandPool / D3D12
+    // ID3D12CommandAllocator) on memory pressure / Free Memory Now.
+    wgpu_core::aqw_trim_command_encoders(16);
 }
 
 thread_local! {

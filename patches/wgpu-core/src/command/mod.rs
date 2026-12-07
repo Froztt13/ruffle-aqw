@@ -78,6 +78,7 @@ pub(crate) use self::{
     },
 };
 
+pub(crate) use allocator::trim_all as trim_command_allocators;
 pub(crate) use allocator::CommandAllocator;
 
 /// cbindgen:ignore
