@@ -5,8 +5,11 @@ use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
 const ALLOCATION_GRANULARITY: u32 = 16;
-/// AQW build: the most free command buffers an encoder keeps after a reset (see `reset_all`).
-const MAX_FREE_COMMAND_BUFFERS: usize = ALLOCATION_GRANULARITY as usize;
+/// Turu (R5): the most free command buffers an encoder keeps after a reset (see `reset_all`).
+/// Raised from 16 to 64 now that R3 caps `CommandAllocator::free_encoders`, avoiding per-frame
+/// `vkFreeCommandBuffers` / `vkAllocateCommandBuffers` churn on steady-state segments while
+/// still freeing oversized spikes.
+const MAX_FREE_COMMAND_BUFFERS: usize = (ALLOCATION_GRANULARITY as usize) * 4;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -268,8 +271,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let excess = self.free.len().saturating_sub(MAX_FREE_COMMAND_BUFFERS);
         // (On by default, before Mugetsu's switches, which stay as they are.)
         if excess > 0 {
-            let freed = self.free.split_off(self.free.len() - excess);
-            unsafe { self.device.raw.free_command_buffers(self.raw, &freed) };
+            // Turu (R5): slice + truncate avoids allocating a temporary `Vec` via `split_off`.
+            unsafe {
+                self.device
+                    .raw
+                    .free_command_buffers(self.raw, &self.free[MAX_FREE_COMMAND_BUFFERS..])
+            };
+            self.free.truncate(MAX_FREE_COMMAND_BUFFERS);
             let _ = crate::AQW_COMMAND_BUFFERS.try_update(
                 core::sync::atomic::Ordering::Relaxed,
                 core::sync::atomic::Ordering::Relaxed,
@@ -285,9 +293,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Some(keep) = test.keep {
             if self.free.len() > keep {
                 // (After the reset every command buffer of the pool is in its initial state.)
-                let extra = self.free.split_off(keep);
-                unsafe { self.device.raw.free_command_buffers(self.raw, &extra) };
-                let freed = extra.len();
+                let freed = self.free.len() - keep;
+                unsafe {
+                    self.device
+                        .raw
+                        .free_command_buffers(self.raw, &self.free[keep..])
+                };
+                self.free.truncate(keep);
                 let _ = crate::AQW_COMMAND_BUFFERS.try_update(
                     core::sync::atomic::Ordering::Relaxed,
                     core::sync::atomic::Ordering::Relaxed,

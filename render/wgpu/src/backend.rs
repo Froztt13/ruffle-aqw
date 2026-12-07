@@ -90,9 +90,11 @@ pub fn create_wgpu_instance(
 #[cfg(not(windows))]
 pub fn adapter_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
     unsafe {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            // Turu: OpenGL too (GL G3: `GL_NVX_gpu_memory_info`, `GL_ATI_meminfo`).
+            // Turu (R5): check Vulkan first on both Linux and Android (`VK_EXT_memory_budget`),
+            // then fall back to OpenGL / GLES (GL G3: `GL_NVX_gpu_memory_info`, `GL_ATI_meminfo`;
+            // OpenGL ES has no extension for this so it returns `None`).
             return adapter
                 .as_hal::<wgpu::hal::api::Vulkan>()
                 .and_then(|adapter| adapter.memory_budget())
@@ -101,14 +103,6 @@ pub fn adapter_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
                         .as_hal::<wgpu::hal::api::Gles>()
                         .and_then(|adapter| adapter.memory_budget())
                 });
-        }
-        // Turu: OpenGL ES has no extension for this, so on a phone this is None for now (an
-        // open question of docs/GL_RENDERER_PROPOSAL.md in Turu, G3).
-        #[cfg(target_os = "android")]
-        {
-            return adapter
-                .as_hal::<wgpu::hal::api::Gles>()
-                .and_then(|adapter| adapter.memory_budget());
         }
         #[cfg(target_os = "macos")]
         {
