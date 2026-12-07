@@ -13,6 +13,8 @@
 
 use alloc::vec::Vec;
 use glow::HasContext;
+#[cfg(not(webgl))]
+use hashbrown::HashMap;
 
 /// What a GL call is for, for the counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,8 +285,11 @@ const CAPS: [u32; 8] = [
     glow::DEPTH_CLAMP,
 ];
 
-/// What `Replay` knows of the context's state: `None` where it doesn't know. All of it is
-/// forgotten whenever the replay runs a command it doesn't model (a copy, a resolve, ...).
+/// Inline slot count for [`Shadow`] arrays (covers all texture units, samplers, vertex
+/// attributes/buffers, and uniform buffer slots Ruffle uses with zero heap allocations).
+const SLOTS: usize = 16;
+
+/// What `Replay` knows of the context's state: `None` where it doesn't know.
 #[derive(Default)]
 struct Shadow {
     program: Option<Option<glow::Program>>,
@@ -312,14 +317,16 @@ struct Shadow {
     blend_func: Option<[u32; 4]>,
     active_texture: Option<u32>,
     /// Per texture unit: the texture bound and its target (the unit's other targets unknown).
-    textures: Vec<Option<(u32, glow::Texture)>>,
-    samplers: Vec<Option<Option<glow::Sampler>>>,
-    buffer_ranges: Vec<((u32, u32), (glow::Buffer, i32, i32))>,
+    textures: [Option<(u32, glow::Texture)>; SLOTS],
+    samplers: [Option<Option<glow::Sampler>>; SLOTS],
+    /// Indexed `UNIFORM_BUFFER` range bindings (`0..SLOTS`). Other targets fall back to always binding.
+    uniform_buffers: [Option<(glow::Buffer, i32, i32)>; SLOTS],
     array_buffer: Option<Option<glow::Buffer>>,
-    attrib_enabled: Vec<Option<bool>>,
-    attrib_divisor: Vec<Option<u32>>,
-    binding_divisor: Vec<Option<u32>>,
-    vertex_buffers: Vec<Option<(glow::Buffer, i32, i32)>>,
+    element_array_buffer: Option<Option<glow::Buffer>>,
+    attrib_enabled: [Option<bool>; SLOTS],
+    attrib_divisor: [Option<u32>; SLOTS],
+    binding_divisor: [Option<u32>; SLOTS],
+    vertex_buffers: [Option<(glow::Buffer, i32, i32)>; SLOTS],
 }
 
 /// Whether `slot` already holds `value` (and `skip` allows skipping); otherwise records it.
@@ -332,14 +339,65 @@ fn same<T: PartialEq>(skip: bool, slot: &mut Option<T>, value: T) -> bool {
     false
 }
 
-/// `v[i]`, grown as needed.
+/// Like [`same`] for a fixed-size slot array; indices past the inline bound never skip.
 #[inline]
-fn at<T: Default>(v: &mut Vec<T>, i: u32) -> &mut T {
-    let i = i as usize;
-    if v.len() <= i {
-        v.resize_with(i + 1, T::default);
+fn same_at<T: PartialEq>(skip: bool, slots: &mut [Option<T>], i: u32, value: T) -> bool {
+    match slots.get_mut(i as usize) {
+        Some(slot) => same(skip, slot, value),
+        None => false,
     }
-    &mut v[i]
+}
+
+/// Clears `slots[i]` if `i` is within the inline bound.
+#[inline]
+fn clear_at<T>(slots: &mut [Option<T>], i: u32) {
+    if let Some(slot) = slots.get_mut(i as usize) {
+        *slot = None;
+    }
+}
+
+/// Per-texture `TEXTURE_BASE_LEVEL` / `TEXTURE_MAX_LEVEL` cache for one submit.
+#[derive(Default)]
+struct TextureLevels {
+    #[cfg(not(webgl))]
+    map: HashMap<glow::Texture, (i32, i32)>,
+    #[cfg(webgl)]
+    list: Vec<(glow::Texture, i32, i32)>,
+}
+
+impl TextureLevels {
+    /// Records `(base, max)` for `texture` and returns whether that pair was already known.
+    fn update(&mut self, texture: glow::Texture, base: i32, max: i32) -> bool {
+        #[cfg(not(webgl))]
+        {
+            self.map.insert(texture, (base, max)) == Some((base, max))
+        }
+        #[cfg(webgl)]
+        {
+            match self.list.iter_mut().find(|(t, _, _)| *t == texture) {
+                Some(k) => {
+                    let known = (k.1, k.2) == (base, max);
+                    (k.1, k.2) = (base, max);
+                    known
+                }
+                None => {
+                    self.list.push((texture, base, max));
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Which parts of [`Shadow`] an unmodeled GL command can invalidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Invalidation {
+    None,
+    All,
+    ClearBuffer(u32),
+    ActiveTexture,
+    ReadFbo,
+    ReadFboAndActiveTexture,
 }
 
 /// The stencil faces `face` names (front 0, back 1).
@@ -425,7 +483,7 @@ pub(super) struct Replay {
     s: Shadow,
     fb: DrawFramebuffer,
     /// Texture object state, which only `BindTexture` changes in a submit: base and max level.
-    texture_levels: Vec<(glow::Texture, i32, i32)>,
+    texture_levels: TextureLevels,
 }
 
 impl Replay {
@@ -439,7 +497,7 @@ impl Replay {
                 attached: [None; POINTS],
                 wanted: None,
             },
-            texture_levels: Vec::new(),
+            texture_levels: TextureLevels::default(),
         }
     }
 
@@ -855,9 +913,10 @@ impl Replay {
     /// `glBindTexture` on the active unit.
     pub unsafe fn bind_texture(&mut self, gl: &glow::Context, target: u32, texture: glow::Texture) {
         let skipped = match self.s.active_texture {
-            Some(unit) => same(
+            Some(unit) => same_at(
                 self.levers.state,
-                at(&mut self.s.textures, unit),
+                &mut self.s.textures,
+                unit,
                 (target, texture),
             ),
             None => false,
@@ -876,16 +935,8 @@ impl Replay {
         base: i32,
         max: i32,
     ) {
-        let known = self
-            .texture_levels
-            .iter_mut()
-            .find(|(t, _, _)| *t == texture);
-        let skipped =
-            self.levers.state && known.as_ref().is_some_and(|k| (k.1, k.2) == (base, max));
-        match known {
-            Some(k) => (k.1, k.2) = (base, max),
-            None => self.texture_levels.push((texture, base, max)),
-        }
+        let was_known = self.texture_levels.update(texture, base, max);
+        let skipped = self.levers.state && was_known;
         if !self.skip(Kind::Texture, skipped) {
             self.count(Kind::Texture, 1);
             unsafe { gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, base) };
@@ -899,7 +950,7 @@ impl Replay {
         unit: u32,
         sampler: Option<glow::Sampler>,
     ) {
-        let skipped = same(self.levers.state, at(&mut self.s.samplers, unit), sampler);
+        let skipped = same_at(self.levers.state, &mut self.s.samplers, unit, sampler);
         if !self.skip(Kind::Sampler, skipped) {
             unsafe { gl.bind_sampler(unit, sampler) };
         }
@@ -914,18 +965,15 @@ impl Replay {
         offset: i32,
         size: i32,
     ) {
-        let key = (target, slot);
-        let value = (buffer, offset, size);
-        let skipped = match self.s.buffer_ranges.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, known)) => {
-                let same = self.levers.state && *known == value;
-                *known = value;
-                same
-            }
-            None => {
-                self.s.buffer_ranges.push((key, value));
-                false
-            }
+        let skipped = if target == glow::UNIFORM_BUFFER {
+            same_at(
+                self.levers.state,
+                &mut self.s.uniform_buffers,
+                slot,
+                (buffer, offset, size),
+            )
+        } else {
+            false
         };
         if !self.skip(Kind::Buffer, skipped) {
             unsafe { gl.bind_buffer_range(target, slot, Some(buffer), offset, size) };
@@ -940,10 +988,27 @@ impl Replay {
         }
     }
 
+    /// Turu (R2): `glBindBuffer(ELEMENT_ARRAY_BUFFER)`. Returns `true` when the binding was
+    /// emitted so the caller can sync `Queue::current_index_buffer`.
+    pub unsafe fn bind_element_array_buffer(
+        &mut self,
+        gl: &glow::Context,
+        buffer: Option<glow::Buffer>,
+    ) -> bool {
+        let skipped = same(self.levers.state, &mut self.s.element_array_buffer, buffer);
+        if !self.skip(Kind::Buffer, skipped) {
+            unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, buffer) };
+            true
+        } else {
+            false
+        }
+    }
+
     pub unsafe fn enable_attrib(&mut self, gl: &glow::Context, location: u32) {
-        let skipped = same(
+        let skipped = same_at(
             self.levers.state,
-            at(&mut self.s.attrib_enabled, location),
+            &mut self.s.attrib_enabled,
+            location,
             true,
         );
         if !self.skip(Kind::Vertex, skipped) {
@@ -952,9 +1017,10 @@ impl Replay {
     }
 
     pub unsafe fn disable_attrib(&mut self, gl: &glow::Context, location: u32) {
-        let skipped = same(
+        let skipped = same_at(
             self.levers.state,
-            at(&mut self.s.attrib_enabled, location),
+            &mut self.s.attrib_enabled,
+            location,
             false,
         );
         if !self.skip(Kind::Vertex, skipped) {
@@ -968,36 +1034,38 @@ impl Replay {
     /// so what's known of that binding goes. `elsewhere`: bound to a binding of another index
     /// (`glVertexAttribBinding`), so its `glVertexAttribDivisor` no longer holds either.
     pub fn attrib_layout_changed(&mut self, location: u32, elsewhere: bool) {
-        *at(&mut self.s.vertex_buffers, location) = None;
-        *at(&mut self.s.binding_divisor, location) = None;
+        clear_at(&mut self.s.vertex_buffers, location);
+        clear_at(&mut self.s.binding_divisor, location);
         if elsewhere {
-            *at(&mut self.s.attrib_divisor, location) = None;
+            clear_at(&mut self.s.attrib_divisor, location);
         }
     }
 
     /// `glVertexAttribDivisor`, which since OpenGL ES 3.1 is `glVertexAttribBinding(i, i)` and
     /// `glVertexBindingDivisor(i, divisor)`.
     pub unsafe fn attrib_divisor(&mut self, gl: &glow::Context, location: u32, divisor: u32) {
-        let skipped = same(
+        let skipped = same_at(
             self.levers.state,
-            at(&mut self.s.attrib_divisor, location),
+            &mut self.s.attrib_divisor,
+            location,
             divisor,
         );
         if !self.skip(Kind::Vertex, skipped) {
-            *at(&mut self.s.binding_divisor, location) = None;
+            clear_at(&mut self.s.binding_divisor, location);
             unsafe { gl.vertex_attrib_divisor(location, divisor) };
         }
     }
 
     pub unsafe fn binding_divisor(&mut self, gl: &glow::Context, index: u32, divisor: u32) {
-        let skipped = same(
+        let skipped = same_at(
             self.levers.state,
-            at(&mut self.s.binding_divisor, index),
+            &mut self.s.binding_divisor,
+            index,
             divisor,
         );
         if !self.skip(Kind::Vertex, skipped) {
             // (Which attributes read this binding isn't tracked.)
-            self.s.attrib_divisor.clear();
+            self.s.attrib_divisor.fill(None);
             unsafe { gl.vertex_binding_divisor(index, divisor) };
         }
     }
@@ -1010,9 +1078,10 @@ impl Replay {
         offset: i32,
         stride: i32,
     ) {
-        let skipped = same(
+        let skipped = same_at(
             self.levers.state,
-            at(&mut self.s.vertex_buffers, index),
+            &mut self.s.vertex_buffers,
+            index,
             (buffer, offset, stride),
         );
         if !self.skip(Kind::Vertex, skipped) {
@@ -1053,7 +1122,7 @@ impl Replay {
         if !matches!(*command, C::BindAttachment { .. }) {
             unsafe { self.finish_setup(gl) };
         }
-        let (kind, n, changes_state) = match *command {
+        let (kind, n, invalidation) = match *command {
             C::Draw { .. }
             | C::DrawIndexed { .. }
             | C::DrawIndirect { .. }
@@ -1068,6 +1137,7 @@ impl Replay {
             | C::SetVertexAttribute { .. }
             | C::UnsetVertexAttribute(..)
             | C::SetVertexBuffer { .. }
+            | C::SetIndexBuffer(..)
             | C::SetDepth(..)
             | C::SetDepthBias(..)
             | C::ConfigureDepthStencil(..)
@@ -1080,32 +1150,69 @@ impl Replay {
             | C::BindSampler(..)
             | C::BindTexture { .. } => return,
             // (The sRGB clear workaround draws with a program of its own.)
-            C::ClearColorF { .. } => (Kind::Clear, 1, shader_clear),
-            C::ClearColorU(..) | C::ClearColorI(..) => (Kind::Clear, 1, false),
-            C::ClearDepth(..) | C::ClearStencil(..) => (Kind::Clear, 2, false),
-            C::ClearDepthAndStencil(..) => (Kind::Clear, 3, false),
-            C::InvalidateAttachments(..) => (Kind::Fbo, 1, false),
-            // (The index buffer has a cache of its own, `Queue::current_index_buffer`.)
-            C::SetIndexBuffer(..) => (Kind::Buffer, 1, false),
+            C::ClearColorF { .. } => (
+                Kind::Clear,
+                1,
+                if shader_clear {
+                    Invalidation::All
+                } else {
+                    Invalidation::None
+                },
+            ),
+            C::ClearColorU(..) | C::ClearColorI(..) => (Kind::Clear, 1, Invalidation::None),
+            C::ClearDepth(..) | C::ClearStencil(..) => (Kind::Clear, 2, Invalidation::None),
+            C::ClearDepthAndStencil(..) => (Kind::Clear, 3, Invalidation::None),
+            C::InvalidateAttachments(..) => (Kind::Fbo, 1, Invalidation::None),
             // (Uniforms of the current program, which `self` doesn't track.)
-            C::SetImmediates { .. } => (Kind::Uniform, 1, false),
+            C::SetImmediates { .. } => (Kind::Uniform, 1, Invalidation::None),
             C::InsertDebugMarker(..)
             | C::PushDebugGroup(..)
             | C::PopDebugGroup
             | C::BeginQuery(..)
             | C::EndQuery(..)
-            | C::TimestampQuery(..) => (Kind::Other, 1, false),
-            C::CopyBufferToBuffer { .. }
-            | C::CopyBufferToTexture { .. }
-            | C::CopyTextureToBuffer { .. }
-            | C::CopyTextureToTexture { .. }
-            | C::ClearBuffer { .. } => (Kind::Copy, 3, true),
-            C::ResolveAttachment { .. } => (Kind::Fbo, 6, true),
-            _ => (Kind::Other, 1, true),
+            | C::TimestampQuery(..) => (Kind::Other, 1, Invalidation::None),
+            // Turu (R2): targeted invalidation for copy/clear commands instead of `forget()`.
+            // `CopyBufferToBuffer` uses COPY_READ/COPY_WRITE (or temporarily ELEMENT_ARRAY_BUFFER
+            // and restores it from `current_index_buffer`), touching no shadowed state.
+            C::CopyBufferToBuffer { .. } => (Kind::Copy, 3, Invalidation::None),
+            C::ClearBuffer { dst_target, .. } => {
+                (Kind::Copy, 3, Invalidation::ClearBuffer(dst_target))
+            }
+            C::CopyBufferToTexture { .. } => (Kind::Copy, 3, Invalidation::ActiveTexture),
+            C::CopyTextureToBuffer { .. } => (Kind::Copy, 3, Invalidation::ReadFbo),
+            C::CopyTextureToTexture { .. } => {
+                (Kind::Copy, 3, Invalidation::ReadFboAndActiveTexture)
+            }
+            C::ResolveAttachment { .. } => (Kind::Fbo, 6, Invalidation::All),
+            _ => (Kind::Other, 1, Invalidation::All),
         };
         self.count(kind, n);
-        if changes_state {
-            self.forget();
+        self.apply_invalidation(invalidation);
+    }
+
+    fn apply_invalidation(&mut self, invalidation: Invalidation) {
+        match invalidation {
+            Invalidation::None => {}
+            Invalidation::All => self.forget(),
+            Invalidation::ClearBuffer(dst_target) => match dst_target {
+                glow::ARRAY_BUFFER => self.s.array_buffer = None,
+                glow::ELEMENT_ARRAY_BUFFER => self.s.element_array_buffer = None,
+                glow::UNIFORM_BUFFER => self.s.uniform_buffers.fill(None),
+                _ => {}
+            },
+            Invalidation::ActiveTexture => self.invalidate_active_texture(),
+            Invalidation::ReadFbo => self.s.read_fbo = None,
+            Invalidation::ReadFboAndActiveTexture => {
+                self.s.read_fbo = None;
+                self.invalidate_active_texture();
+            }
+        }
+    }
+
+    fn invalidate_active_texture(&mut self) {
+        match self.s.active_texture {
+            Some(unit) => clear_at(&mut self.s.textures, unit),
+            None => self.s.textures.fill(None),
         }
     }
 }
@@ -1499,5 +1606,79 @@ mod tests {
         assert_eq!(error_name(glow::INVALID_ENUM), "GL_INVALID_ENUM");
         assert_eq!(error_name(glow::OUT_OF_MEMORY), "GL_OUT_OF_MEMORY");
         assert_eq!(error_name(0xDEAD), "an unknown GL error");
+    }
+
+    #[test]
+    fn same_at_deduplicates_in_bounds_and_never_skips_out_of_bounds() {
+        let mut slots = [None; SLOTS];
+        assert!(!same_at(true, &mut slots, 0, 42u32));
+        assert!(same_at(true, &mut slots, 0, 42u32));
+        clear_at(&mut slots, 0);
+        assert!(!same_at(true, &mut slots, 0, 42u32));
+        // Out-of-bounds slots must never skip or panic.
+        assert!(!same_at(true, &mut slots, SLOTS as u32, 99u32));
+        assert!(!same_at(true, &mut slots, SLOTS as u32, 99u32));
+        clear_at(&mut slots, SLOTS as u32);
+    }
+
+    #[cfg(not(webgl))]
+    #[test]
+    fn targeted_invalidation_preserves_unrelated_shadow_state() {
+        let mut r = Replay::new();
+        let tex0 = glow::NativeTexture(core::num::NonZeroU32::new(1).unwrap());
+        let tex1 = glow::NativeTexture(core::num::NonZeroU32::new(2).unwrap());
+        let buf = glow::NativeBuffer(core::num::NonZeroU32::new(3).unwrap());
+        let fbo = glow::NativeFramebuffer(core::num::NonZeroU32::new(4).unwrap());
+
+        r.s.active_texture = Some(0);
+        r.s.textures[0] = Some((glow::TEXTURE_2D, tex0));
+        r.s.textures[1] = Some((glow::TEXTURE_2D, tex1));
+        r.s.draw_fbo = Some(Some(fbo));
+        r.s.read_fbo = Some(Some(fbo));
+        r.s.array_buffer = Some(Some(buf));
+        r.s.element_array_buffer = Some(Some(buf));
+        r.s.uniform_buffers[0] = Some((buf, 0, 64));
+        r.s.caps[0] = Some(true);
+
+        // CopyBufferToBuffer: preserves everything.
+        r.apply_invalidation(Invalidation::None);
+        assert_eq!(r.s.textures[0], Some((glow::TEXTURE_2D, tex0)));
+        assert_eq!(r.s.read_fbo, Some(Some(fbo)));
+        assert_eq!(r.s.element_array_buffer, Some(Some(buf)));
+
+        // CopyBufferToTexture: clears only active unit 0.
+        r.apply_invalidation(Invalidation::ActiveTexture);
+        assert_eq!(r.s.textures[0], None);
+        assert_eq!(r.s.textures[1], Some((glow::TEXTURE_2D, tex1)));
+        assert_eq!(r.s.read_fbo, Some(Some(fbo)));
+        assert_eq!(r.s.caps[0], Some(true));
+
+        // CopyTextureToBuffer: clears only read_fbo.
+        r.apply_invalidation(Invalidation::ReadFbo);
+        assert_eq!(r.s.read_fbo, None);
+        assert_eq!(r.s.draw_fbo, Some(Some(fbo)));
+        assert_eq!(r.s.textures[1], Some((glow::TEXTURE_2D, tex1)));
+
+        // CopyTextureToTexture with unknown active_texture: clears read_fbo and all textures.
+        r.s.read_fbo = Some(Some(fbo));
+        r.s.active_texture = None;
+        r.apply_invalidation(Invalidation::ReadFboAndActiveTexture);
+        assert_eq!(r.s.read_fbo, None);
+        assert_eq!(r.s.textures[1], None);
+        assert_eq!(r.s.draw_fbo, Some(Some(fbo)));
+
+        // ClearBuffer targets only the matching buffer binding.
+        r.apply_invalidation(Invalidation::ClearBuffer(glow::ARRAY_BUFFER));
+        assert_eq!(r.s.array_buffer, None);
+        assert_eq!(r.s.element_array_buffer, Some(Some(buf)));
+        assert_eq!(r.s.uniform_buffers[0], Some((buf, 0, 64)));
+
+        r.apply_invalidation(Invalidation::ClearBuffer(glow::ELEMENT_ARRAY_BUFFER));
+        assert_eq!(r.s.element_array_buffer, None);
+        assert_eq!(r.s.uniform_buffers[0], Some((buf, 0, 64)));
+
+        r.apply_invalidation(Invalidation::ClearBuffer(glow::UNIFORM_BUFFER));
+        assert_eq!(r.s.uniform_buffers[0], None);
+        assert_eq!(r.s.caps[0], Some(true));
     }
 }
