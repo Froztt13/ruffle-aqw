@@ -114,6 +114,10 @@ fn drain_excess<T>(pool: &mut Vec<T>, keep: usize) -> Vec<T> {
 
 /// Turu (R3): trims every live device's free command encoder pool down to `keep` encoders,
 /// dropping excess encoders outside the pool locks.
+///
+/// Dropping a pooled `DynCommandEncoder` remains sound even if its `wgpu_core::Device` drops
+/// concurrently while `trim_all` holds `Arc<PoolVec>`, because every HAL backend's
+/// `CommandEncoder` retains its own `Arc`/COM reference to shared device state.
 #[cfg(feature = "std")]
 pub(crate) fn trim_all(keep: usize) {
     let live: Vec<Arc<PoolVec>> = {

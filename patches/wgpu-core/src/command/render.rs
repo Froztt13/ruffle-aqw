@@ -2304,8 +2304,8 @@ pub(super) fn encode_render_pass(
 
     // Turu (R1b): when the backend never emits transition barriers and resets per-pass state
     // cleanly (Metal, Noop), and this pass cannot trigger any Pre-Pass work (no prior discards,
-    // no queries, no indirect draw validation), keep consecutive render passes in the same open
-    // command buffer instead of closing and opening one per pass.
+    // no pass-level or in-pass queries, no indirect draw validation), keep consecutive render
+    // passes in the same open command buffer instead of closing and opening one per pass.
     let share_command_buffer = parent_state
         .raw_encoder
         .raw
@@ -2313,7 +2313,16 @@ pub(super) fn encode_render_pass(
         && !parent_state.texture_memory_actions.has_discards()
         && occlusion_query_set.is_none()
         && timestamp_writes.is_none()
-        && device.indirect_validation.is_none();
+        && device.indirect_validation.is_none()
+        && (!device.features.intersects(
+            wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES | wgt::Features::PIPELINE_STATISTICS_QUERY,
+        ) || !base.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                ArcRenderCommand::WriteTimestamp { .. }
+                    | ArcRenderCommand::BeginPipelineStatisticsQuery { .. }
+            )
+        }));
 
     let raw_encoder = if share_command_buffer {
         parent_state

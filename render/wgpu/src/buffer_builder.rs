@@ -84,7 +84,8 @@ impl BufferBuilder {
     ) -> Result<Range<wgpu::BufferAddress>, BufferFull> {
         let elem_size = std::mem::size_of::<T>();
         let start = self.inner.len().next_multiple_of(elem_size.max(1));
-        let Some(byte_len) = iter.len().checked_mul(elem_size) else {
+        let expected = iter.len();
+        let Some(byte_len) = expected.checked_mul(elem_size) else {
             return Err(BufferFull);
         };
         let Some(end) = start.checked_add(byte_len) else {
@@ -95,7 +96,7 @@ impl BufferBuilder {
         }
         self.inner.reserve(end - self.inner.len());
         self.inner.resize(start, 0);
-        for item in iter {
+        for item in iter.take(expected) {
             self.inner.extend_from_slice(bytemuck::bytes_of(&item));
         }
         Ok((start as wgpu::BufferAddress)..(self.inner.len() as wgpu::BufferAddress))
@@ -122,5 +123,74 @@ impl BufferBuilder {
             );
             view.copy_from_slice(&self.inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LyingExactIter {
+        reported: usize,
+        remaining: usize,
+    }
+
+    impl Iterator for LyingExactIter {
+        type Item = u32;
+
+        fn next(&mut self) -> Option<u32> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            Some(0x1122_3344)
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.reported, Some(self.reported))
+        }
+    }
+
+    impl ExactSizeIterator for LyingExactIter {}
+
+    #[test]
+    fn add_strided_iter_aligns_streams_and_respects_limit() {
+        let limits = wgpu::Limits::downlevel_webgl2_defaults();
+        let mut builder = BufferBuilder::new(&limits, 0);
+        builder.set_buffer_limit(16);
+
+        // Seed 2 bytes so the next u32 write must pad to offset 4.
+        let r0 = builder.add_strided_iter([1u16].into_iter()).unwrap();
+        assert_eq!(r0, 0..2);
+
+        let r1 = builder
+            .add_strided_iter([0xAABB_CCDDu32, 0x0102_0304u32].into_iter())
+            .unwrap();
+        assert_eq!(r1, 4..12);
+        assert_eq!(&builder.bytes()[2..4], &[0, 0]);
+        assert_eq!(
+            &builder.bytes()[4..12],
+            bytemuck::cast_slice(&[0xAABB_CCDDu32, 0x0102_0304u32])
+        );
+
+        // Empty iterator at aligned offset succeeds without growing.
+        let r2 = builder
+            .add_strided_iter(core::iter::empty::<u32>())
+            .unwrap();
+        assert_eq!(r2, 12..12);
+
+        // Exceeding `limit` returns `Err(BufferFull)` without mutating `inner`.
+        assert!(builder.add_strided_iter([1u32, 2u32].into_iter()).is_err());
+        assert_eq!(builder.bytes().len(), 12);
+
+        // A lying `ExactSizeIterator` that yields more than `len()` is capped at `len()`.
+        let r3 = builder
+            .add_strided_iter(LyingExactIter {
+                reported: 1,
+                remaining: 5,
+            })
+            .unwrap();
+        assert_eq!(r3, 12..16);
+        assert_eq!(builder.bytes().len(), 16);
     }
 }

@@ -1054,6 +1054,30 @@ impl CommandEncoder {
         Self::drain_barriers(raw, base, snatch_guard);
     }
 
+    /// Turu (R1a): returns whether the backend needs transition barriers for `base`'s pending
+    /// transitions. Clears pending transitions and returns `false` when the backend emits no
+    /// commands for them (Metal, Noop, and GLES for non-storage transitions).
+    fn has_pending_barriers(raw: &dyn hal::DynCommandEncoder, base: &mut Tracker) -> bool {
+        if !raw.has_transition_barriers() {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return false;
+        }
+        let buf_pending = base.buffers.pending_transitions();
+        let tex_pending = base.textures.pending_transitions();
+        if buf_pending.is_empty() && tex_pending.is_empty() {
+            return false;
+        }
+        let mut buf_iter = buf_pending.iter().map(|p| p.usage.clone());
+        let mut tex_iter = tex_pending.iter().map(|p| p.usage.clone());
+        if !raw.needs_transition_barriers(&mut buf_iter, &mut tex_iter) {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return false;
+        }
+        true
+    }
+
     /// AQW build: like [`Self::drain_barriers`], but only opens a command buffer on `encoder`
     /// (with `label`) when there are barriers to record. Returns whether it opened one.
     pub(crate) fn drain_barriers_into_new_pass(
@@ -1062,27 +1086,7 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
         label: Option<&str>,
     ) -> Result<bool, DeviceError> {
-        // Turu (R1a): skip allocating HAL barriers and opening an empty Pre-Pass command buffer
-        // when the backend emits no commands for these transitions (Metal, Noop, and GLES for
-        // non-storage transitions).
-        if !encoder.raw.has_transition_barriers() {
-            base.buffers.clear_transitions();
-            base.textures.clear_transitions();
-            return Ok(false);
-        }
-        let buf_pending = base.buffers.pending_transitions();
-        let tex_pending = base.textures.pending_transitions();
-        if buf_pending.is_empty() && tex_pending.is_empty() {
-            return Ok(false);
-        }
-        let mut buf_iter = buf_pending.iter().map(|p| p.usage.clone());
-        let mut tex_iter = tex_pending.iter().map(|p| p.usage.clone());
-        if !encoder
-            .raw
-            .needs_transition_barriers(&mut buf_iter, &mut tex_iter)
-        {
-            base.buffers.clear_transitions();
-            base.textures.clear_transitions();
+        if !Self::has_pending_barriers(encoder.raw.as_ref(), base) {
             return Ok(false);
         }
 
@@ -1111,22 +1115,7 @@ impl CommandEncoder {
     ) {
         profiling::scope!("drain_barriers");
 
-        // Turu (R1a): avoid collecting HAL barrier vectors when the backend ignores them.
-        if !raw.has_transition_barriers() {
-            base.buffers.clear_transitions();
-            base.textures.clear_transitions();
-            return;
-        }
-        let buf_pending = base.buffers.pending_transitions();
-        let tex_pending = base.textures.pending_transitions();
-        if buf_pending.is_empty() && tex_pending.is_empty() {
-            return;
-        }
-        let mut buf_iter = buf_pending.iter().map(|p| p.usage.clone());
-        let mut tex_iter = tex_pending.iter().map(|p| p.usage.clone());
-        if !raw.needs_transition_barriers(&mut buf_iter, &mut tex_iter) {
-            base.buffers.clear_transitions();
-            base.textures.clear_transitions();
+        if !Self::has_pending_barriers(raw, base) {
             return;
         }
 

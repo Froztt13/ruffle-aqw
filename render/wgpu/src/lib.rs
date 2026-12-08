@@ -923,12 +923,16 @@ pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
     // thread waits for the hold to end, so this would wait its 2 s for nothing. The drops
     // finish right after the hold.
     #[cfg(not(target_family = "wasm"))]
-    if !GL_HELD.with(std::cell::Cell::get) {
-        wgpu_core::aqw_flush_encoder_drops();
+    {
+        if !GL_HELD.with(std::cell::Cell::get) {
+            wgpu_core::aqw_flush_encoder_drops();
+        }
+        // Turu (R3): drop excess pooled command encoders (Vulkan VkCommandPool / D3D12
+        // ID3D12CommandAllocator) on memory pressure / Free Memory Now. Safe even while `GL_HELD`
+        // is true because `gles::CommandEncoder::drop` clears CPU-side buffers without locking the
+        // GL context.
+        wgpu_core::aqw_trim_command_encoders(16);
     }
-    // Turu (R3): drop excess pooled command encoders (Vulkan VkCommandPool / D3D12
-    // ID3D12CommandAllocator) on memory pressure / Free Memory Now.
-    wgpu_core::aqw_trim_command_encoders(16);
 }
 
 thread_local! {

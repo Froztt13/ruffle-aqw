@@ -400,6 +400,75 @@ enum Invalidation {
     ReadFboAndActiveTexture,
 }
 
+/// Classifies an unmodeled GL command for stats and targeted [`Shadow`] invalidation.
+/// Returns `None` for commands already handled directly by [`Replay`] methods.
+fn unmodeled_command(
+    command: &super::Command,
+    shader_clear: bool,
+) -> Option<(Kind, u64, Invalidation)> {
+    use super::Command as C;
+    Some(match *command {
+        C::Draw { .. }
+        | C::DrawIndexed { .. }
+        | C::DrawIndirect { .. }
+        | C::DrawIndexedIndirect { .. }
+        | C::ResetFramebuffer { .. }
+        | C::BindAttachment { .. }
+        | C::SetDrawColorBuffers(..)
+        | C::SetViewport { .. }
+        | C::SetScissor(..)
+        | C::SetStencilFunc { .. }
+        | C::SetStencilOps { .. }
+        | C::SetVertexAttribute { .. }
+        | C::UnsetVertexAttribute(..)
+        | C::SetVertexBuffer { .. }
+        | C::SetIndexBuffer(..)
+        | C::SetDepth(..)
+        | C::SetDepthBias(..)
+        | C::ConfigureDepthStencil(..)
+        | C::SetAlphaToCoverage(..)
+        | C::SetProgram(..)
+        | C::SetPrimitive(..)
+        | C::SetBlendConstant(..)
+        | C::SetColorTarget { .. }
+        | C::BindBuffer { .. }
+        | C::BindSampler(..)
+        | C::BindTexture { .. } => return None,
+        // (The sRGB clear workaround draws with a program of its own.)
+        C::ClearColorF { .. } => (
+            Kind::Clear,
+            1,
+            if shader_clear {
+                Invalidation::All
+            } else {
+                Invalidation::None
+            },
+        ),
+        C::ClearColorU(..) | C::ClearColorI(..) => (Kind::Clear, 1, Invalidation::None),
+        C::ClearDepth(..) | C::ClearStencil(..) => (Kind::Clear, 2, Invalidation::None),
+        C::ClearDepthAndStencil(..) => (Kind::Clear, 3, Invalidation::None),
+        C::InvalidateAttachments(..) => (Kind::Fbo, 1, Invalidation::None),
+        // (Uniforms of the current program, which `self` doesn't track.)
+        C::SetImmediates { .. } => (Kind::Uniform, 1, Invalidation::None),
+        C::InsertDebugMarker(..)
+        | C::PushDebugGroup(..)
+        | C::PopDebugGroup
+        | C::BeginQuery(..)
+        | C::EndQuery(..)
+        | C::TimestampQuery(..) => (Kind::Other, 1, Invalidation::None),
+        // Turu (R2): targeted invalidation for copy/clear commands instead of `forget()`.
+        // `CopyBufferToBuffer` uses COPY_READ/COPY_WRITE (or temporarily ELEMENT_ARRAY_BUFFER
+        // and restores it from `current_index_buffer`), touching no shadowed state.
+        C::CopyBufferToBuffer { .. } => (Kind::Copy, 3, Invalidation::None),
+        C::ClearBuffer { dst_target, .. } => (Kind::Copy, 3, Invalidation::ClearBuffer(dst_target)),
+        C::CopyBufferToTexture { .. } => (Kind::Copy, 3, Invalidation::ActiveTexture),
+        C::CopyTextureToBuffer { .. } => (Kind::Copy, 3, Invalidation::ReadFbo),
+        C::CopyTextureToTexture { .. } => (Kind::Copy, 3, Invalidation::ReadFboAndActiveTexture),
+        C::ResolveAttachment { .. } => (Kind::Fbo, 6, Invalidation::All),
+        _ => (Kind::Other, 1, Invalidation::All),
+    })
+}
+
 /// The stencil faces `face` names (front 0, back 1).
 fn faces(face: u32) -> &'static [usize] {
     match face {
@@ -1117,74 +1186,12 @@ impl Replay {
         command: &super::Command,
         shader_clear: bool,
     ) {
-        use super::Command as C;
         // A pass's setup ends at its first command after the attachments.
-        if !matches!(*command, C::BindAttachment { .. }) {
+        if !matches!(*command, super::Command::BindAttachment { .. }) {
             unsafe { self.finish_setup(gl) };
         }
-        let (kind, n, invalidation) = match *command {
-            C::Draw { .. }
-            | C::DrawIndexed { .. }
-            | C::DrawIndirect { .. }
-            | C::DrawIndexedIndirect { .. }
-            | C::ResetFramebuffer { .. }
-            | C::BindAttachment { .. }
-            | C::SetDrawColorBuffers(..)
-            | C::SetViewport { .. }
-            | C::SetScissor(..)
-            | C::SetStencilFunc { .. }
-            | C::SetStencilOps { .. }
-            | C::SetVertexAttribute { .. }
-            | C::UnsetVertexAttribute(..)
-            | C::SetVertexBuffer { .. }
-            | C::SetIndexBuffer(..)
-            | C::SetDepth(..)
-            | C::SetDepthBias(..)
-            | C::ConfigureDepthStencil(..)
-            | C::SetAlphaToCoverage(..)
-            | C::SetProgram(..)
-            | C::SetPrimitive(..)
-            | C::SetBlendConstant(..)
-            | C::SetColorTarget { .. }
-            | C::BindBuffer { .. }
-            | C::BindSampler(..)
-            | C::BindTexture { .. } => return,
-            // (The sRGB clear workaround draws with a program of its own.)
-            C::ClearColorF { .. } => (
-                Kind::Clear,
-                1,
-                if shader_clear {
-                    Invalidation::All
-                } else {
-                    Invalidation::None
-                },
-            ),
-            C::ClearColorU(..) | C::ClearColorI(..) => (Kind::Clear, 1, Invalidation::None),
-            C::ClearDepth(..) | C::ClearStencil(..) => (Kind::Clear, 2, Invalidation::None),
-            C::ClearDepthAndStencil(..) => (Kind::Clear, 3, Invalidation::None),
-            C::InvalidateAttachments(..) => (Kind::Fbo, 1, Invalidation::None),
-            // (Uniforms of the current program, which `self` doesn't track.)
-            C::SetImmediates { .. } => (Kind::Uniform, 1, Invalidation::None),
-            C::InsertDebugMarker(..)
-            | C::PushDebugGroup(..)
-            | C::PopDebugGroup
-            | C::BeginQuery(..)
-            | C::EndQuery(..)
-            | C::TimestampQuery(..) => (Kind::Other, 1, Invalidation::None),
-            // Turu (R2): targeted invalidation for copy/clear commands instead of `forget()`.
-            // `CopyBufferToBuffer` uses COPY_READ/COPY_WRITE (or temporarily ELEMENT_ARRAY_BUFFER
-            // and restores it from `current_index_buffer`), touching no shadowed state.
-            C::CopyBufferToBuffer { .. } => (Kind::Copy, 3, Invalidation::None),
-            C::ClearBuffer { dst_target, .. } => {
-                (Kind::Copy, 3, Invalidation::ClearBuffer(dst_target))
-            }
-            C::CopyBufferToTexture { .. } => (Kind::Copy, 3, Invalidation::ActiveTexture),
-            C::CopyTextureToBuffer { .. } => (Kind::Copy, 3, Invalidation::ReadFbo),
-            C::CopyTextureToTexture { .. } => {
-                (Kind::Copy, 3, Invalidation::ReadFboAndActiveTexture)
-            }
-            C::ResolveAttachment { .. } => (Kind::Fbo, 6, Invalidation::All),
-            _ => (Kind::Other, 1, Invalidation::All),
+        let Some((kind, n, invalidation)) = unmodeled_command(command, shader_clear) else {
+            return;
         };
         self.count(kind, n);
         self.apply_invalidation(invalidation);
@@ -1680,5 +1687,69 @@ mod tests {
         r.apply_invalidation(Invalidation::ClearBuffer(glow::UNIFORM_BUFFER));
         assert_eq!(r.s.uniform_buffers[0], None);
         assert_eq!(r.s.caps[0], Some(true));
+    }
+
+    #[cfg(not(webgl))]
+    #[test]
+    fn unmodeled_command_classifies_copies_clears_and_index_buffer() {
+        use super::super::Command as C;
+
+        let buf = glow::NativeBuffer(core::num::NonZeroU32::new(1).unwrap());
+        let tex = glow::NativeTexture(core::num::NonZeroU32::new(2).unwrap());
+
+        assert_eq!(unmodeled_command(&C::SetIndexBuffer(buf), false), None);
+        assert_eq!(
+            unmodeled_command(
+                &C::ClearColorF {
+                    draw_buffer: 0,
+                    color: [0.0; 4],
+                    is_srgb: false,
+                },
+                false,
+            ),
+            Some((Kind::Clear, 1, Invalidation::None)),
+        );
+        assert_eq!(
+            unmodeled_command(
+                &C::ClearColorF {
+                    draw_buffer: 0,
+                    color: [0.0; 4],
+                    is_srgb: true,
+                },
+                true,
+            ),
+            Some((Kind::Clear, 1, Invalidation::All)),
+        );
+        assert_eq!(
+            unmodeled_command(
+                &C::CopyTextureToTexture {
+                    src: tex,
+                    src_target: glow::TEXTURE_2D,
+                    dst: tex,
+                    dst_target: glow::TEXTURE_2D,
+                    copy: crate::TextureCopy {
+                        src_base: crate::TextureCopyBase {
+                            mip_level: 0,
+                            array_layer: 0,
+                            origin: wgt::Origin3d::ZERO,
+                            aspect: crate::FormatAspects::COLOR,
+                        },
+                        dst_base: crate::TextureCopyBase {
+                            mip_level: 0,
+                            array_layer: 0,
+                            origin: wgt::Origin3d::ZERO,
+                            aspect: crate::FormatAspects::COLOR,
+                        },
+                        size: crate::CopyExtent {
+                            width: 1,
+                            height: 1,
+                            depth: 1,
+                        },
+                    },
+                },
+                false,
+            ),
+            Some((Kind::Copy, 3, Invalidation::ReadFboAndActiveTexture)),
+        );
     }
 }

@@ -325,14 +325,20 @@ impl Recorder {
         if barriers.is_empty() {
             return;
         }
-        let start = self.recorded.barriers.len() as u32;
+        let start = u32::try_from(self.recorded.barriers.len())
+            .expect("recorded D3D12 barrier offset overflow");
+        let len =
+            u32::try_from(barriers.len()).expect("recorded D3D12 barrier slice length overflow");
+        start
+            .checked_add(len)
+            .expect("recorded D3D12 barrier range overflow");
         // SAFETY: bitwise copies, never dropped (no reference counts change), see `RecordedOps`.
         self.recorded.barriers.extend(
             barriers
                 .iter()
                 .map(|barrier| ManuallyDrop::new(unsafe { ptr::read(barrier) })),
         );
-        self.push(Op::Barriers(start, barriers.len() as u32));
+        self.push(Op::Barriers(start, len));
     }
     pub(super) unsafe fn CopyBufferRegion(
         &mut self,
@@ -597,6 +603,11 @@ impl Recorder {
 }
 
 /// What the list being replayed into currently has bound (see `replay`).
+///
+/// Raw COM pointer addresses (`heaps`, `graphics_root_sig`, `compute_root_sig`, `pipeline`) are
+/// valid for deduplication across a merged run because `wgpu-core`'s command buffer `Tracker`
+/// (and `DeviceShared` for descriptor heaps) keeps those objects alive until GPU execution
+/// completes, preventing COM address reuse within a single `merge_command_buffers` pass.
 #[derive(Default)]
 pub(super) struct ReplayState {
     heaps: [usize; 2],
@@ -632,9 +643,10 @@ fn scissor_key(r: &Foundation::RECT) -> [i32; 4] {
 ///
 /// # Safety
 ///
-/// `list` must be an open `ID3D12GraphicsCommandList`, and every resource referenced by raw
-/// pointer in `recorded` (barriers and texture copy locations) must remain alive until GPU
-/// execution of `list` completes.
+/// `list` must be an open `ID3D12GraphicsCommandList`, every resource referenced by raw pointer
+/// in `recorded` (barriers and texture copy locations) must remain alive until GPU execution of
+/// `list` completes, and every descriptor heap, root signature, and pipeline state deduplicated
+/// by raw pointer in `state` must remain alive across the entire merged run.
 pub(super) unsafe fn replay(
     recorded: &mut RecordedOps,
     list: &Direct3D12::ID3D12GraphicsCommandList,
@@ -682,7 +694,8 @@ pub(super) unsafe fn replay(
                 Op::GraphicsCbv(i, a) => list.SetGraphicsRootConstantBufferView(i, a),
                 Op::ComputeCbv(i, a) => list.SetComputeRootConstantBufferView(i, a),
                 Op::Barriers(start, len) => {
-                    let slice = &barriers[start as usize..(start + len) as usize];
+                    let start = start as usize;
+                    let slice = &barriers[start..start + len as usize];
                     // `ManuallyDrop<T>` has the same layout as `T`.
                     let raw: &[Direct3D12::D3D12_RESOURCE_BARRIER] =
                         core::slice::from_raw_parts(slice.as_ptr().cast(), slice.len());
