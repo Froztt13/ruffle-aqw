@@ -558,6 +558,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             return Some(texture);
         }
         drop(texture);
+        if !crate::gpu_oom::should_make_room() {
+            crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::Bitmap);
+            return None;
+        }
         self.cab_recycler.clear();
         tracing::warn!(
             target: "ruffle_aqw_perf",
@@ -576,12 +580,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         if !crate::aqw_out_of_memory(scope) {
             return Some(texture);
         }
-        tracing::warn!(
-            target: "ruffle_aqw_perf",
-            "GPU still out of memory for a {}x{} bitmap; not creating it",
-            desc.size.width,
-            desc.size.height
-        );
+        crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::Bitmap);
         None
     }
 
@@ -620,7 +619,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             })();
             match result {
                 Ok(slices) => return Some(slices),
-                Err(_) if attempt == 0 => {
+                Err(_) if attempt == 0 && crate::gpu_oom::should_make_room() => {
                     tracing::warn!(
                         target: "ruffle_aqw_perf",
                         "GPU out of memory for shape buffers; freeing idle textures and retrying"
@@ -629,13 +628,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     self.offscreen_texture_pool.clear_idle();
                     crate::release_gpu_memory(&self.descriptors);
                 }
-                Err(_) => {}
+                Err(_) => break,
             }
         }
-        tracing::warn!(
-            target: "ruffle_aqw_perf",
-            "GPU still out of memory for shape buffers; shape not drawn"
-        );
+        crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeBuffers);
         None
     }
 
@@ -837,27 +833,19 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         // small texture plus its uniforms. If the GPU is out of memory, free idle pooled
         // textures, let the GPU release them, and try once more (see
         // `create_texture_making_room`). If it still fails, the shape draws nothing.
-        let mut gradients = None;
-        for attempt in 0..2 {
-            if let Some(made) = self.shared_gradients(&lyon_mesh.gradients) {
-                gradients = Some(made);
-                break;
-            }
-            if attempt == 0 {
-                tracing::warn!(
-                    target: "ruffle_aqw_perf",
-                    "GPU out of memory for shape gradients; freeing idle textures and retrying"
-                );
-                self.texture_pool.clear_idle();
-                self.offscreen_texture_pool.clear_idle();
-                crate::release_gpu_memory(&self.descriptors);
-            }
-        }
-        let Some(gradients) = gradients else {
+        let mut gradients = self.shared_gradients(&lyon_mesh.gradients);
+        if gradients.is_none() && crate::gpu_oom::should_make_room() {
             tracing::warn!(
                 target: "ruffle_aqw_perf",
-                "GPU still out of memory for shape gradients; shape not drawn"
+                "GPU out of memory for shape gradients; freeing idle textures and retrying"
             );
+            self.texture_pool.clear_idle();
+            self.offscreen_texture_pool.clear_idle();
+            crate::release_gpu_memory(&self.descriptors);
+            gradients = self.shared_gradients(&lyon_mesh.gradients);
+        }
+        let Some(gradients) = gradients else {
+            crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeGradients);
             return Mesh {
                 draws: Vec::new(),
                 bounds,

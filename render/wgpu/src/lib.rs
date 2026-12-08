@@ -1008,6 +1008,68 @@ pub(crate) mod gpu_oom {
     /// How long after an out-of-memory error its follow-up validation errors are tolerated.
     const TOLERANCE: Duration = Duration::from_secs(3);
 
+    /// Minimum interval between `make_room` retries on shape-upload OOM: once idle textures have
+    /// been freed in a burst, repeating the stall on every shape in the same frame frees nothing.
+    const MAKE_ROOM_COOLDOWN: Duration = Duration::from_secs(1);
+
+    /// Minimum interval between GPU-OOM skip warnings (matching `try_staging_write`): an OOM
+    /// frame skips dozens of allocations, and on Android each warning is a Sentry breadcrumb.
+    const OOM_WARN_EVERY: Duration = Duration::from_secs(5);
+
+    /// Resource category for rate-limited GPU OOM skip warnings.
+    #[derive(Clone, Copy)]
+    pub enum OomResource {
+        ShapeGradients = 0,
+        ShapeBuffers = 1,
+        Bitmap = 2,
+    }
+
+    impl OomResource {
+        fn label(self) -> &'static str {
+            match self {
+                Self::ShapeGradients => "shape gradients",
+                Self::ShapeBuffers => "shape buffers",
+                Self::Bitmap => "bitmaps",
+            }
+        }
+    }
+
+    /// Whether a GPU allocation that hit OOM should free idle textures and retry once.
+    ///
+    /// Returns `false` when the device is already lost or `make_room` already ran recently.
+    pub fn should_make_room() -> bool {
+        if device_lost().is_some() {
+            return false;
+        }
+        static LAST_MAKE_ROOM: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut last) = LAST_MAKE_ROOM.lock() else {
+            return false;
+        };
+        if last.is_some_and(|t| t.elapsed() < MAKE_ROOM_COOLDOWN) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    /// Rate-limited warning when a GPU allocation fails due to OOM and is skipped.
+    pub fn warn_resource_skipped(kind: OomResource) {
+        static SKIPPED: Mutex<[(Option<Instant>, u32); 3]> = Mutex::new([(None, 0); 3]);
+        if let Ok(mut slots) = SKIPPED.lock() {
+            let slot = &mut slots[kind as usize];
+            slot.1 += 1;
+            if slot.0.is_none_or(|last| last.elapsed() >= OOM_WARN_EVERY) {
+                tracing::warn!(
+                    target: "ruffle_aqw_perf",
+                    "GPU out of memory for {}; {} skipped since the last report",
+                    kind.label(),
+                    slot.1
+                );
+                *slot = (Some(Instant::now()), 0);
+            }
+        }
+    }
+
     pub fn install_error_handler(device: &wgpu::Device) {
         // AQW build: the GPU can drop the device (wgpu loses it when the driver runs out of
         // memory, on phones with 4 GB). Nothing drawn after that shows, but the game and its
