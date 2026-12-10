@@ -381,6 +381,10 @@ pub struct Player {
     /// AQW build: recent `render` durations in ms, so catch-up only runs extra frames when
     /// they still fit in the frame budget alongside drawing.
     recent_render_timings: VecDeque<f64>,
+    /// Turu: whether the frontend skips rendering on catch-up ticks (Android's `Screen::behind`),
+    /// so [`Self::max_frames_per_tick`] budgets without subtracting render time and scales its
+    /// catch-up cap with frame rate.
+    skip_late_renders: bool,
     /// Total SWF frames run, so the frontend can tell which ticks actually ran a frame.
     frames_run: u64,
 
@@ -521,6 +525,13 @@ impl Player {
         });
     }
 
+    /// Turu: tells the player that the frontend skips rendering on catch-up ticks (Android's
+    /// `Screen::behind`), so [`Self::max_frames_per_tick`] can catch up without reserving render
+    /// time in the tick's frame budget.
+    pub fn set_skip_late_renders(&mut self, skip: bool) {
+        self.skip_late_renders = skip;
+    }
+
     /// Get rough estimate of the max # of times we can update the frame.
     ///
     /// In some cases, we might want to update several times in a row.
@@ -534,17 +545,27 @@ impl Player {
     /// takes more than 1/3 of frame_time, we shouldn't run it more than twice in a row.
     /// This logic is far from perfect, as it doesn't take into account
     /// that things like rendering also take time. But for now it's good enough.
-    fn max_frames_per_tick(&self) -> u32 {
+    #[must_use]
+    pub fn max_frames_per_tick(&self) -> u32 {
         // AQW build: catch up by at most `catchup_frames()` extra frames (default 1), and only
         // when running them plus one render still fits in a frame. Stock Ruffle catches up by
         // up to 4 frames and ignores render time, so heavy scenes visibly skip several frames
         // at once while the in-game counter still says 24 FPS.
-        let max_frames = 1 + catchup_frames();
+        let catchup = catchup_frames();
+        let average =
+            |timings: &VecDeque<f64>| timings.iter().sum::<f64>() / timings.len().max(1) as f64;
+        // Turu: when the frontend skips rendering on catch-up ticks (Android's `Screen::behind`),
+        // a catch-up tick pays no render time, so budget against the full frame time and scale the
+        // frame cap with frame rate (~66 ms window: 2 at 24/30 FPS, 4 at 60 FPS, 8 at 120 FPS).
+        if self.skip_late_renders {
+            let average_run_frame_ms = (!self.recent_run_frame_timings.is_empty())
+                .then(|| average(&self.recent_run_frame_timings));
+            return skip_render_max_frames(self.frame_time(1000.0), average_run_frame_ms, catchup);
+        }
+        let max_frames = 1 + catchup;
         if self.recent_run_frame_timings.is_empty() {
             return max_frames;
         }
-        let average =
-            |timings: &VecDeque<f64>| timings.iter().sum::<f64>() / timings.len().max(1) as f64;
         let average_run_frame_time = average(&self.recent_run_frame_timings).max(0.1);
         let budget = self.frame_time(1000.0) - average(&self.recent_render_timings);
         ((budget / average_run_frame_time) as u32).clamp(1, max_frames)
@@ -3823,6 +3844,7 @@ impl PlayerBuilder {
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 recent_render_timings: VecDeque::with_capacity(10),
+                skip_late_renders: false,
                 frames_run: 0,
                 start_time: Instant::now(),
                 time_offset: 0,
@@ -4182,6 +4204,40 @@ fn catchup_frames() -> u32 {
     })
 }
 
+/// Turu: wall-clock catch-up window (ms) when the frontend skips late renders
+/// (`Player::set_skip_late_renders`): ~2 frames at 30 FPS (66.7 ms), scaling to 4 at 60 FPS
+/// and 8 at 120 FPS so higher `Set FPS` gets the same catch-up headroom.
+pub const SKIP_RENDER_CATCHUP_WINDOW_MS: f64 = 66.0;
+
+/// Turu: maximum SWF frames `Player::tick` may run on a catch-up tick when the frontend skips
+/// rendering (`Player::set_skip_late_renders(true)`).
+///
+/// `catchup == 0` disables catch-up (returns `1`), honouring `RUFFLE_CATCHUP_FRAMES=0`.
+#[must_use]
+pub fn skip_render_max_frames(
+    frame_ms: f64,
+    average_run_frame_ms: Option<f64>,
+    catchup: u32,
+) -> u32 {
+    if catchup == 0 {
+        return 1;
+    }
+    let min_cap = 1 + catchup;
+    let max_cap = 16.max(min_cap);
+    let cap = if frame_ms.is_finite() && frame_ms > 0.0 {
+        ((SKIP_RENDER_CATCHUP_WINDOW_MS / frame_ms).ceil() as u32).clamp(min_cap, max_cap)
+    } else {
+        min_cap
+    };
+    let Some(run_ms) = average_run_frame_ms else {
+        return cap;
+    };
+    if !frame_ms.is_finite() || frame_ms <= 0.0 {
+        return 1;
+    }
+    ((frame_ms / run_ms.max(0.1)) as u32).clamp(1, cap)
+}
+
 /// AQW build: the longest and the summed time of the steps at the ends of the GC's cycles so
 /// far, in microseconds, and how many cycles there were (see `Player::collect_garbage`: those
 /// steps are what a cycle cannot spread over frames).
@@ -4470,4 +4526,65 @@ fn stop_at_frame() -> Option<u64> {
             .ok()
             .and_then(|n| n.parse().ok())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_render_max_frames_scales_with_frame_rate_and_run_cost() {
+        // 24 FPS (41.67 ms) and 30 FPS (33.33 ms): 2-frame cap.
+        assert_eq!(skip_render_max_frames(1000.0 / 24.0, Some(3.0), 1), 2);
+        assert_eq!(skip_render_max_frames(1000.0 / 30.0, Some(3.0), 1), 2);
+        // 60 FPS (16.67 ms): 4-frame cap when run_frame is fast, 2 when 8 ms, 1 when 12 ms.
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(1.0), 1), 4);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(3.0), 1), 4);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(8.0), 1), 2);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(12.0), 1), 1);
+        // 120 FPS (8.33 ms): 8-frame cap when run_frame is fast.
+        assert_eq!(skip_render_max_frames(1000.0 / 120.0, Some(1.0), 1), 8);
+        // Slow run_frame (>= frame_ms / 2) at 30 FPS drops to 1 frame.
+        assert_eq!(skip_render_max_frames(1000.0 / 30.0, Some(20.0), 1), 1);
+        // No timings recorded yet returns the frame-rate cap.
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, None, 1), 4);
+        // RUFFLE_CATCHUP_FRAMES=0 disables catch-up even when skip_late_renders is enabled.
+        assert_eq!(skip_render_max_frames(1000.0 / 30.0, Some(1.0), 0), 1);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, None, 0), 1);
+        // Non-finite, non-positive, or tiny frame_ms stays bounded.
+        assert_eq!(skip_render_max_frames(0.0, None, 1), 2);
+        assert_eq!(skip_render_max_frames(-10.0, None, 1), 2);
+        assert_eq!(skip_render_max_frames(f64::NAN, None, 1), 2);
+        assert_eq!(skip_render_max_frames(f64::INFINITY, None, 1), 2);
+        assert_eq!(skip_render_max_frames(f64::INFINITY, Some(1.0), 1), 1);
+        assert_eq!(skip_render_max_frames(0.001, None, 1), 16);
+        assert_eq!(skip_render_max_frames(0.001, None, 20), 21);
+    }
+
+    #[test]
+    fn player_max_frames_per_tick_honors_skip_late_renders() {
+        let player = PlayerBuilder::new().with_frame_rate(Some(30.0)).build();
+        let mut p = player.lock().expect("fresh player lock");
+        p.recent_run_frame_timings.push_back(3.0);
+        // Heavy 50 ms renders exceed a 33.3 ms frame.
+        p.recent_render_timings.push_back(50.0);
+
+        // Default (desktop): render time leaves no budget, so max_frames_per_tick is 1.
+        assert_eq!(p.max_frames_per_tick(), 1);
+
+        // Android (skip_late_renders): catch-up ticks don't render, so 2 frames fit at 30 FPS.
+        p.set_skip_late_renders(true);
+        assert_eq!(p.max_frames_per_tick(), 2);
+
+        // Slow run_frame (20 ms) still caps to 1 even with skip_late_renders.
+        p.recent_run_frame_timings.clear();
+        p.recent_run_frame_timings.push_back(20.0);
+        assert_eq!(p.max_frames_per_tick(), 1);
+
+        // 60 FPS with fast run_frame (3 ms) allows 4 catch-up frames.
+        p.frame_rate = 60.0;
+        p.recent_run_frame_timings.clear();
+        p.recent_run_frame_timings.push_back(3.0);
+        assert_eq!(p.max_frames_per_tick(), 4);
+    }
 }

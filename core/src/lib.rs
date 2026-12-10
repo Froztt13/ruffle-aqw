@@ -80,6 +80,8 @@ pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
 pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack};
+/// Turu: catch-up frame cap for frontends that skip late renders (`Player::set_skip_late_renders`).
+pub use player::{SKIP_RENDER_CATCHUP_WINDOW_MS, skip_render_max_frames};
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;
