@@ -16,7 +16,7 @@
 //! when something refers to one of its objects). `RUFFLE_NO_CACHE_BATCH` turns this off.
 
 use crate::filters::batch::{MAX_SLOTS, Slot, SlotGlow};
-use crate::surface::{LayerRect, is_leaf};
+use crate::surface::{LayerRect, can_batch_in_slot};
 use ruffle_render::backend::BitmapCacheEntry;
 use ruffle_render::commands::{Command, CommandList};
 use ruffle_render::filters::Filter;
@@ -58,7 +58,8 @@ pub fn signature(entry: &BitmapCacheEntry, width: u32, height: u32) -> Option<Ve
         || height == 0
         || width > PAGE_WIDTH
         || height > PAGE_MAX_HEIGHT
-        || !is_leaf(&entry.commands)
+        // Turu: allow slot-batchable containers with inner blends (except Shader/Alpha/Erase).
+        || !can_batch_in_slot(&entry.commands)
     {
         return None;
     }
@@ -188,4 +189,115 @@ pub fn slot_glows<'a>(
             blur_offset: *blur_offset,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl};
+    use ruffle_render::commands::RenderBlendMode;
+    use ruffle_render::matrix::Matrix;
+    use ruffle_render::transform::Transform;
+
+    #[derive(Debug)]
+    struct DummyBitmap;
+    impl BitmapHandleImpl for DummyBitmap {}
+
+    fn dummy_entry(commands: CommandList, filters: Vec<Filter>) -> BitmapCacheEntry {
+        BitmapCacheEntry {
+            handle: BitmapHandle(Arc::new(DummyBitmap)),
+            commands,
+            clear: swf::Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+            filters,
+            fresh: true,
+            ancestors: Vec::new(),
+        }
+    }
+
+    fn glow_filter() -> Filter {
+        Filter::GlowFilter(swf::GlowFilter {
+            color: swf::Color::WHITE,
+            blur_x: swf::Fixed16::from_f32(4.0),
+            blur_y: swf::Fixed16::from_f32(4.0),
+            strength: swf::Fixed8::from_f32(1.0),
+            flags: swf::GlowFilterFlags::from_passes(1),
+        })
+    }
+
+    fn blur_filter() -> Filter {
+        Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(4.0),
+            blur_y: swf::Fixed16::from_f32(4.0),
+            flags: swf::BlurFilterFlags::from_passes(1),
+        })
+    }
+
+    #[test]
+    fn signature_accepts_filtered_containers_with_supported_inner_blends() {
+        let mut layer_sub = CommandList::new();
+        layer_sub.commands.push(Command::Blend(
+            CommandList::new(),
+            RenderBlendMode::Builtin(swf::BlendMode::Overlay),
+        ));
+        layer_sub.commands.push(Command::Blend(
+            CommandList::new(),
+            RenderBlendMode::Builtin(swf::BlendMode::Multiply),
+        ));
+
+        let mut cmds = CommandList::new();
+        cmds.commands.push(Command::DrawRect {
+            color: swf::Color::WHITE,
+            matrix: Matrix::IDENTITY,
+        });
+        cmds.commands.push(Command::Blend(
+            layer_sub,
+            RenderBlendMode::Builtin(swf::BlendMode::Layer),
+        ));
+
+        let entry = dummy_entry(cmds, vec![glow_filter(), blur_filter()]);
+        assert_eq!(signature(&entry, 64, 64), Some(vec![GLOW, BLUR]));
+    }
+
+    #[test]
+    fn signature_rejects_unsafe_blends_alpha_mask_and_stage3d() {
+        for mode in [swf::BlendMode::Erase, swf::BlendMode::Alpha] {
+            let mut inner = CommandList::new();
+            inner.commands.push(Command::Blend(
+                CommandList::new(),
+                RenderBlendMode::Builtin(mode),
+            ));
+            let mut cmds = CommandList::new();
+            cmds.commands.push(Command::Blend(
+                inner,
+                RenderBlendMode::Builtin(swf::BlendMode::Layer),
+            ));
+            let entry = dummy_entry(cmds, vec![glow_filter()]);
+            assert_eq!(signature(&entry, 64, 64), None);
+        }
+
+        let mut alpha_mask_cmds = CommandList::new();
+        alpha_mask_cmds.commands.push(Command::RenderAlphaMask {
+            maskee_commands: CommandList::new(),
+            mask_commands: CommandList::new(),
+        });
+        assert_eq!(
+            signature(&dummy_entry(alpha_mask_cmds, vec![blur_filter()]), 64, 64),
+            None
+        );
+
+        let mut stage3d_cmds = CommandList::new();
+        stage3d_cmds.commands.push(Command::RenderStage3D {
+            bitmap: BitmapHandle(Arc::new(DummyBitmap)),
+            transform: Transform::default(),
+        });
+        assert_eq!(
+            signature(&dummy_entry(stage3d_cmds, vec![glow_filter()]), 64, 64),
+            None
+        );
+    }
 }

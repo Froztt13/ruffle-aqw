@@ -485,6 +485,25 @@ pub fn picture_micros<T: RenderTarget + 'static>(renderer: &dyn RenderBackend) -
         .map(|threaded| threaded.picture_micros())
 }
 
+/// Turu: runs `f` on `renderer`'s render thread and returns its result, or `None` if `renderer`
+/// is not recording on a separate render thread (e.g. for reading the render thread's OS tid).
+pub fn on_render_thread<T: RenderTarget + 'static, R: Send + 'static>(
+    renderer: &dyn RenderBackend,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
+    let renderer: &dyn Any = renderer;
+    let threaded = renderer
+        .downcast_ref::<ThreadedBackend<T>>()
+        .filter(|threaded| !threaded.sync_only)?;
+    let out = Arc::new(Mutex::new(None));
+    let slot = out.clone();
+    let thread = threaded.thread();
+    thread.wait_for(thread.run(Box::new(move || {
+        *lock(&slot) = Some(f());
+    })));
+    lock(&out).take()
+}
+
 impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
     fn viewport_dimensions(&self) -> ViewportDimensions {
         self.viewport

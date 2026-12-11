@@ -14,6 +14,7 @@ use ruffle_macros::istr;
 use serde::Serialize;
 use serde_json::{Map as JsonObject, Value as JsonValue};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Deref;
 
 fn deserialize_json_inner<'gc>(
@@ -434,6 +435,40 @@ fn direct_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_JSON_TREE").is_none())
 }
 
+/// Turu: maximum byte capacity retained by a thread's `JSON.stringify` scratch buffer after a call.
+const MAX_RETAINED_STRINGIFY_SCRATCH: usize = 32 * 1024;
+
+thread_local! {
+    static STRINGIFY_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1024));
+}
+
+/// Turu: runs `f` with a cleared reusable thread-local `Vec<u8>`, falling back to a fresh
+/// buffer if an AS3 `toJSON` method re-enters `JSON.stringify` on the same thread, and trimming
+/// outlier capacities above [`MAX_RETAINED_STRINGIFY_SCRATCH`] on exit (including early `Err`).
+fn with_stringify_scratch<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    struct TrimGuard<'a>(&'a mut Vec<u8>);
+    impl Drop for TrimGuard<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+            if self.0.capacity() > MAX_RETAINED_STRINGIFY_SCRATCH {
+                self.0.shrink_to(MAX_RETAINED_STRINGIFY_SCRATCH);
+            }
+        }
+    }
+
+    STRINGIFY_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            buf.clear();
+            let guard = TrimGuard(&mut buf);
+            f(guard.0)
+        }
+        Err(_) => {
+            let mut fallback = Vec::with_capacity(256);
+            f(&mut fallback)
+        }
+    })
+}
+
 /// Implements `JSON.stringify`.
 pub fn stringify<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -487,27 +522,29 @@ pub fn stringify<'gc>(
 
     let mut serializer = AvmSerializer::new(replacer);
     // AQW build: the plain call needs no tree (see `AvmSerializer::write`).
+    // Turu: reuse a thread-local scratch buffer to avoid repeated reallocations on large reads.
     if serializer.replacer.is_none() && indent.is_none() && direct_enabled() {
-        let mut result = Vec::with_capacity(128);
-        serializer.write(activation, val, &mut result)?;
-        // `RUFFLE_JSON_CHECK`: also builds the tree and says when its text differs.
-        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CHECK.get_or_init(|| std::env::var_os("RUFFLE_JSON_CHECK").is_some()) {
-            static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let tree = AvmSerializer::new(None).serialize(activation, val)?;
-            let tree = serde_json::to_vec(&tree).expect("JSON serialization cannot fail");
-            let n = CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if tree != result {
-                tracing::error!(
-                    "JSON.stringify: the direct text differs from the tree's ({} and {} bytes)",
-                    result.len(),
-                    tree.len()
-                );
-            } else if n % 5000 == 0 {
-                tracing::info!(target: "ruffle_aqw_perf", "JSON.stringify: {n} texts checked against the tree");
+        return with_stringify_scratch(|result| {
+            serializer.write(activation, val, result)?;
+            // `RUFFLE_JSON_CHECK`: also builds the tree and says when its text differs.
+            static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *CHECK.get_or_init(|| std::env::var_os("RUFFLE_JSON_CHECK").is_some()) {
+                static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let tree = AvmSerializer::new(None).serialize(activation, val)?;
+                let tree = serde_json::to_vec(&tree).expect("JSON serialization cannot fail");
+                let n = CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if tree != *result {
+                    tracing::error!(
+                        "JSON.stringify: the direct text differs from the tree's ({} and {} bytes)",
+                        result.len(),
+                        tree.len()
+                    );
+                } else if n % 5000 == 0 {
+                    tracing::info!(target: "ruffle_aqw_perf", "JSON.stringify: {n} texts checked against the tree");
+                }
             }
-        }
-        return Ok(AvmString::new_utf8_bytes(activation.gc(), &result).into());
+            Ok(AvmString::new_utf8_bytes(activation.gc(), result.as_slice()).into())
+        });
     }
     let json = serializer.serialize(activation, val)?;
     let result = match indent {
@@ -522,4 +559,66 @@ pub fn stringify<'gc>(
         None => serde_json::to_vec(&json).expect("JSON serialization cannot fail"),
     };
     Ok(AvmString::new_utf8_bytes(activation.gc(), &result).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_thread_local_scratch_capacity_across_calls() {
+        let (first_cap, first_ptr) = with_stringify_scratch(|buf| {
+            buf.extend_from_slice(&[b'a'; 4096]);
+            (buf.capacity(), buf.as_ptr())
+        });
+        assert!(first_cap >= 4096);
+        assert!(first_cap <= MAX_RETAINED_STRINGIFY_SCRATCH);
+
+        with_stringify_scratch(|buf| {
+            assert!(buf.is_empty());
+            assert_eq!(buf.capacity(), first_cap);
+            assert_eq!(buf.as_ptr(), first_ptr);
+        });
+    }
+
+    #[test]
+    fn reentrant_calls_fall_back_without_borrow_conflict() {
+        with_stringify_scratch(|outer| {
+            outer.extend_from_slice(b"outer:");
+            let inner_bytes = with_stringify_scratch(|inner| {
+                assert!(inner.is_empty());
+                inner.extend_from_slice(b"inner");
+                inner.clone()
+            });
+            outer.extend_from_slice(&inner_bytes);
+            assert_eq!(outer.as_slice(), b"outer:inner");
+        });
+    }
+
+    #[test]
+    fn trims_outlier_capacity_on_ok_and_err() {
+        let ok_res: Result<(), &str> = with_stringify_scratch(|buf| {
+            buf.resize(128 * 1024, b'x');
+            assert!(buf.capacity() > MAX_RETAINED_STRINGIFY_SCRATCH);
+            Ok(())
+        });
+        assert!(ok_res.is_ok());
+        STRINGIFY_SCRATCH.with(|cell| {
+            let buf = cell.borrow();
+            assert!(buf.is_empty());
+            assert!(buf.capacity() <= MAX_RETAINED_STRINGIFY_SCRATCH);
+        });
+
+        let err_res: Result<(), &str> = with_stringify_scratch(|buf| {
+            buf.resize(128 * 1024, b'y');
+            assert!(buf.capacity() > MAX_RETAINED_STRINGIFY_SCRATCH);
+            Err("boom")
+        });
+        assert_eq!(err_res, Err("boom"));
+        STRINGIFY_SCRATCH.with(|cell| {
+            let buf = cell.borrow();
+            assert!(buf.is_empty());
+            assert!(buf.capacity() <= MAX_RETAINED_STRINGIFY_SCRATCH);
+        });
+    }
 }

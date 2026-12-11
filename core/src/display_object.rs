@@ -185,9 +185,11 @@ impl AutoBlendState {
     }
 
     /// Records one eligible uncached render on `swf_frame` with linear transform `matrix`.
-    /// Returns true when the container has settled for `AUTO_BLEND_SETTLE_FRAMES` SWF frames
-    /// without invalidation or linear transform changes.
-    fn record_eligible(&mut self, swf_frame: u64, matrix: [f32; 4]) -> bool {
+    /// Returns true when the container has settled for the required SWF frames
+    /// (`AUTO_BLEND_SETTLE_FRAMES` for `>= AUTO_BLEND_THRESHOLD` complex blends,
+    /// `AUTO_BLEND_LIMB_SETTLE_FRAMES` for the limb tier) without invalidation or linear
+    /// transform changes.
+    fn record_eligible(&mut self, swf_frame: u64, matrix: [f32; 4], complex_count: usize) -> bool {
         if swf_frame == self.last_frame {
             return false;
         }
@@ -198,7 +200,7 @@ impl AutoBlendState {
             self.settle = 1;
             self.settle_matrix = Some(matrix);
         }
-        if self.settle >= AUTO_BLEND_SETTLE_FRAMES {
+        if self.settle >= required_settle_frames(complex_count) {
             self.reset_settle();
             true
         } else {
@@ -213,6 +215,19 @@ impl AutoBlendState {
 const AUTO_BLEND_THRESHOLD: usize = 4;
 /// Turu: frames a qualifying container must render without invalidation before auto-caching.
 const AUTO_BLEND_SETTLE_FRAMES: u8 = 2;
+/// Turu: lower complex-blend threshold for individual settled limbs/parts (`2..4` complex
+/// blends), paired with a stricter 4-SWF-frame settle window so short 2-3 frame effects never
+/// cache while idle/translating outfit limbs do.
+const AUTO_BLEND_LIMB_THRESHOLD: usize = 2;
+const AUTO_BLEND_LIMB_SETTLE_FRAMES: u8 = 4;
+
+fn required_settle_frames(complex_count: usize) -> u8 {
+    if complex_count >= AUTO_BLEND_THRESHOLD {
+        AUTO_BLEND_SETTLE_FRAMES
+    } else {
+        AUTO_BLEND_LIMB_SETTLE_FRAMES
+    }
+}
 /// Turu: consecutive redraws before an auto-cached container drops its cache and backs off.
 const AUTO_BLEND_MAX_REDRAW_STREAK: u8 = 4;
 /// Turu: frames to wait before re-evaluating an auto-cached container after thrashing.
@@ -253,7 +268,7 @@ fn scan_auto_blend_commands(
     mask_stencil_depth: &mut u32,
     seen_base: &mut bool,
     complex_count: &mut usize,
-    top_level: bool,
+    isolated_surface: bool,
 ) -> bool {
     use ruffle_render::commands::Command;
     for command in commands {
@@ -269,7 +284,7 @@ fn scan_auto_blend_commands(
             | Command::DrawRect { .. }
             | Command::DrawLine { .. }
             | Command::DrawLineRect { .. } => {
-                if top_level && *mask_stencil_depth == 0 {
+                if *mask_stencil_depth == 0 {
                     *seen_base = true;
                 }
             }
@@ -279,54 +294,86 @@ fn scan_auto_blend_commands(
                 mask_commands,
             } => {
                 let mut inner_depth = 0;
+                let mut inner_base = false;
+                let mut sub_count = 0usize;
                 if !scan_auto_blend_commands(
                     &maskee_commands.commands,
                     &mut inner_depth,
-                    seen_base,
-                    complex_count,
-                    false,
+                    &mut inner_base,
+                    &mut sub_count,
+                    true,
                 ) {
                     return false;
                 }
                 inner_depth = 0;
+                inner_base = false;
                 if !scan_auto_blend_commands(
                     &mask_commands.commands,
                     &mut inner_depth,
-                    seen_base,
-                    complex_count,
-                    false,
+                    &mut inner_base,
+                    &mut sub_count,
+                    true,
                 ) {
                     return false;
+                }
+                if *mask_stencil_depth == 0 {
+                    *complex_count += sub_count;
                 }
             }
             Command::Blend(sub, mode) => {
                 if is_unsafe_auto_blend(mode) {
                     return false;
                 }
-                if top_level && *mask_stencil_depth == 0 {
-                    if !*seen_base
-                        && !matches!(
-                            mode,
-                            RenderBlendMode::Builtin(
-                                swf::BlendMode::Normal | swf::BlendMode::Layer
-                            )
-                        )
-                    {
+                // Turu: `Normal` and `Layer` render into an isolated transparent surface and
+                // composite onto the parent with associative `over` blending, so their nested
+                // complex blends count toward this container and any base draw inside them
+                // backs subsequent blends.
+                if matches!(
+                    mode,
+                    RenderBlendMode::Builtin(swf::BlendMode::Normal | swf::BlendMode::Layer)
+                ) {
+                    let mut sub_depth = 0;
+                    let mut sub_base = false;
+                    let mut sub_count = 0usize;
+                    if !scan_auto_blend_commands(
+                        &sub.commands,
+                        &mut sub_depth,
+                        &mut sub_base,
+                        &mut sub_count,
+                        true,
+                    ) {
                         return false;
                     }
-                    if is_complex_blend(mode) {
-                        *complex_count += 1;
+                    if *mask_stencil_depth == 0 {
+                        *complex_count += sub_count;
+                        if sub_base {
+                            *seen_base = true;
+                        }
                     }
-                }
-                let mut inner_depth = 0;
-                if !scan_auto_blend_commands(
-                    &sub.commands,
-                    &mut inner_depth,
-                    seen_base,
-                    complex_count,
-                    false,
-                ) {
-                    return false;
+                } else {
+                    if *mask_stencil_depth == 0 {
+                        if !isolated_surface && !*seen_base {
+                            return false;
+                        }
+                        if is_complex_blend(mode) {
+                            *complex_count += 1;
+                        }
+                    }
+                    let mut sub_depth = 0;
+                    let mut sub_base = false;
+                    let mut sub_count = 0usize;
+                    if !scan_auto_blend_commands(
+                        &sub.commands,
+                        &mut sub_depth,
+                        &mut sub_base,
+                        &mut sub_count,
+                        true,
+                    ) {
+                        return false;
+                    }
+                    if *mask_stencil_depth == 0 {
+                        *complex_count += sub_count;
+                    }
                 }
             }
         }
@@ -334,10 +381,11 @@ fn scan_auto_blend_commands(
     true
 }
 
-/// Turu: counts top-level complex blends in `commands` and checks that a non-mask normal base
-/// draw precedes the first complex blend (so flattening into a transparent cache texture doesn't
-/// lose backdrop pixels) and that no Stage3D, Alpha, Erase, or Shader blend is present anywhere
-/// in the subtree.
+/// Turu: counts complex blends across `commands` (including inside `Layer`/`Normal` child
+/// containers and nested blends) and checks that a non-mask normal base draw precedes the first
+/// non-isolated backdrop blend (so flattening into a transparent cache texture doesn't lose
+/// backdrop pixels) and that no Stage3D, Alpha, Erase, or Shader blend is present anywhere in the
+/// subtree.
 fn analyze_auto_blend_commands(commands: &[ruffle_render::commands::Command]) -> (usize, bool) {
     let mut mask_stencil_depth = 0;
     let mut seen_base = false;
@@ -347,7 +395,7 @@ fn analyze_auto_blend_commands(commands: &[ruffle_render::commands::Command]) ->
         &mut mask_stencil_depth,
         &mut seen_base,
         &mut complex_count,
-        true,
+        false,
     ) {
         return (0, false);
     }
@@ -1722,7 +1770,7 @@ pub fn render_base<'gc>(
             } else if !already_cached {
                 let (complex_count, has_base) =
                     analyze_auto_blend_commands(&context.commands.commands[cmd_start..]);
-                let eligible = if complex_count >= AUTO_BLEND_THRESHOLD && has_base {
+                let eligible = if complex_count >= AUTO_BLEND_LIMB_THRESHOLD && has_base {
                     let bounds = this.render_bounds_with_transform(
                         &cur_transform.matrix,
                         false,
@@ -1740,7 +1788,10 @@ pub fn render_base<'gc>(
                 if eligible {
                     let m = cur_transform.matrix;
                     let lin = [m.a, m.b, m.c, m.d];
-                    if cell.auto_blend.record_eligible(swf_frame, lin) {
+                    if cell
+                        .auto_blend
+                        .record_eligible(swf_frame, lin, complex_count)
+                    {
                         cell.cache = Some(BitmapCache {
                             auto_blend: true,
                             auto_last_frame: u64::MAX,
@@ -4612,6 +4663,35 @@ mod auto_blend_cache_tests {
             Command::PopMask,
         ];
         assert_eq!(analyze_auto_blend_commands(&cmds), (0, false));
+
+        // Nested blends inside stencil-only mask geometry do not inflate `complex_count`.
+        let mut stencil_layer = CommandList::new();
+        stencil_layer.commands.push(base_rect());
+        stencil_layer
+            .commands
+            .push(blend_cmd(swf::BlendMode::Overlay));
+        stencil_layer
+            .commands
+            .push(blend_cmd(swf::BlendMode::Overlay));
+        stencil_layer
+            .commands
+            .push(blend_cmd(swf::BlendMode::Overlay));
+        stencil_layer
+            .commands
+            .push(blend_cmd(swf::BlendMode::Overlay));
+        let stencil_blends = vec![
+            Command::PushMask,
+            Command::Blend(
+                stencil_layer,
+                RenderBlendMode::Builtin(swf::BlendMode::Layer),
+            ),
+            Command::ActivateMask,
+            base_rect(),
+            Command::DeactivateMask,
+            base_rect(),
+            Command::PopMask,
+        ];
+        assert_eq!(analyze_auto_blend_commands(&stencil_blends), (0, true));
     }
 
     #[test]
@@ -4702,16 +4782,16 @@ mod auto_blend_cache_tests {
         let rot = [0.8, 0.6, -0.6, 0.8];
 
         // Same SWF frame (interpolated in-between pictures) only counts once.
-        assert!(!state.record_eligible(10, id));
-        assert!(!state.record_eligible(10, id));
+        assert!(!state.record_eligible(10, id, AUTO_BLEND_THRESHOLD));
+        assert!(!state.record_eligible(10, id, AUTO_BLEND_THRESHOLD));
         assert_eq!(state.settle, 1);
 
         // Changing linear matrix resets settle to 1 instead of settling.
-        assert!(!state.record_eligible(11, rot));
+        assert!(!state.record_eligible(11, rot, AUTO_BLEND_THRESHOLD));
         assert_eq!(state.settle, 1);
 
         // Next SWF frame with same matrix settles and returns true.
-        assert!(state.record_eligible(12, rot));
+        assert!(state.record_eligible(12, rot, AUTO_BLEND_THRESHOLD));
         assert_eq!(state.settle, 0);
 
         // Cooldown advances at most once per SWF frame.
@@ -4729,11 +4809,93 @@ mod auto_blend_cache_tests {
         assert!(state.tick_cooldown(40));
         assert_eq!(state.cooldown, 0);
         assert!(!state.tick_cooldown(40));
-        assert!(!state.record_eligible(40, rot));
+        assert!(!state.record_eligible(40, rot, AUTO_BLEND_THRESHOLD));
         assert_eq!(state.settle, 0);
-        assert!(!state.record_eligible(41, rot));
+        assert!(!state.record_eligible(41, rot, AUTO_BLEND_THRESHOLD));
         assert_eq!(state.settle, 1);
-        assert!(state.record_eligible(42, rot));
+        assert!(state.record_eligible(42, rot, AUTO_BLEND_THRESHOLD));
+    }
+
+    #[test]
+    fn rolls_up_complex_blends_across_layer_and_normal_children() {
+        let make_child = |mode: swf::BlendMode| {
+            let mut sub = CommandList::new();
+            sub.commands.push(base_rect());
+            sub.commands.push(blend_cmd(swf::BlendMode::Overlay));
+            sub.commands.push(blend_cmd(swf::BlendMode::HardLight));
+            Command::Blend(sub, RenderBlendMode::Builtin(mode))
+        };
+
+        let two_layers = vec![
+            make_child(swf::BlendMode::Layer),
+            make_child(swf::BlendMode::Layer),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&two_layers), (4, true));
+
+        let layer_and_normal = vec![
+            make_child(swf::BlendMode::Layer),
+            make_child(swf::BlendMode::Normal),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&layer_and_normal), (4, true));
+
+        let mut base_layer = CommandList::new();
+        base_layer.commands.push(base_rect());
+        let layer_then_top_level = vec![
+            Command::Blend(base_layer, RenderBlendMode::Builtin(swf::BlendMode::Layer)),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+        ];
+        assert_eq!(
+            analyze_auto_blend_commands(&layer_then_top_level),
+            (4, true)
+        );
+
+        let mut later_base_layer = CommandList::new();
+        later_base_layer.commands.push(base_rect());
+        let unbacked_before_layer = vec![
+            blend_cmd(swf::BlendMode::Overlay),
+            Command::Blend(
+                later_base_layer,
+                RenderBlendMode::Builtin(swf::BlendMode::Layer),
+            ),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+        ];
+        assert_eq!(
+            analyze_auto_blend_commands(&unbacked_before_layer),
+            (0, false)
+        );
+    }
+
+    #[test]
+    fn limb_tier_requires_four_settled_swf_frames() {
+        let mut state = AutoBlendState::default();
+        let id = [1.0, 0.0, 0.0, 1.0];
+        let rot = [0.8, 0.6, -0.6, 0.8];
+
+        // Limb tier (2..4 complex blends) requires 4 distinct settled SWF frames.
+        assert!(!state.record_eligible(1, id, AUTO_BLEND_LIMB_THRESHOLD));
+        assert!(!state.record_eligible(2, id, AUTO_BLEND_LIMB_THRESHOLD));
+        assert!(!state.record_eligible(3, id, AUTO_BLEND_LIMB_THRESHOLD));
+        assert!(state.record_eligible(4, id, AUTO_BLEND_LIMB_THRESHOLD));
+        assert_eq!(state.settle, 0);
+
+        // Linear matrix change resets settle to 1.
+        assert!(!state.record_eligible(10, id, 3));
+        assert!(!state.record_eligible(11, id, 3));
+        assert!(!state.record_eligible(12, rot, 3));
+        assert_eq!(state.settle, 1);
+        assert!(!state.record_eligible(13, rot, 3));
+        assert!(!state.record_eligible(14, rot, 3));
+        assert!(state.record_eligible(15, rot, 3));
+        assert_eq!(state.settle, 0);
+
+        // Full threshold (>= 4 complex blends) still settles in 2 SWF frames.
+        assert!(!state.record_eligible(20, rot, AUTO_BLEND_THRESHOLD));
+        assert!(state.record_eligible(21, rot, AUTO_BLEND_THRESHOLD));
     }
 
     #[test]
