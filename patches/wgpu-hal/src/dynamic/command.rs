@@ -301,7 +301,7 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     }
 
     fn can_share_render_pass_command_buffer(&self) -> bool {
-        C::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER
+        CommandEncoder::can_share_render_pass_command_buffer(self)
     }
 
     fn needs_transition_barriers(

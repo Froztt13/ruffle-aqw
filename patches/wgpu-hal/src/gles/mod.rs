@@ -1139,6 +1139,8 @@ pub struct CommandEncoder {
     cmd_buffer: CommandBuffer,
     state: command::State,
     private_caps: PrivateCapabilities,
+    /// Turu (R1b): device workarounds checked by `can_share_render_pass_command_buffer`.
+    workarounds: Workarounds,
     counters: Arc<wgt::HalCounters>,
     /// AQW build (Turu, GL G5c): the device's emptied command buffers.
     spare_buffers: Arc<aqw::SpareBuffers>,

@@ -23,6 +23,11 @@ type ShaderStage<'a> = (
 );
 type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
 
+// Turu (R1b): resource usages that can trigger `glMemoryBarrier` on GLES.
+const WRITABLE_STORAGE_BUFFER_USES: wgt::BufferUses = wgt::BufferUses::STORAGE_READ_WRITE;
+const WRITABLE_STORAGE_TEXTURE_USES: wgt::TextureUses =
+    wgt::TextureUses::STORAGE_READ_WRITE.union(wgt::TextureUses::STORAGE_WRITE_ONLY);
+
 struct CompilationContext<'a> {
     layout: &'a super::PipelineLayout,
     sampler_map: &'a mut super::SamplerBindMap,
@@ -136,6 +141,10 @@ impl super::Device {
         desc: &crate::TextureDescriptor,
         drop_callback: Option<crate::DropCallback>,
     ) -> super::Texture {
+        // Turu (R1b): track writable storage textures so shared render-pass CBs stay sound.
+        if desc.usage.intersects(WRITABLE_STORAGE_TEXTURE_USES) {
+            self.spare_buffers.note_storage_resource();
+        }
         super::Texture {
             inner: super::TextureInner::Texture {
                 raw: glow::NativeTexture(name),
@@ -163,6 +172,10 @@ impl super::Device {
         desc: &crate::TextureDescriptor,
         drop_callback: Option<crate::DropCallback>,
     ) -> super::Texture {
+        // Turu (R1b): track writable storage textures so shared render-pass CBs stay sound.
+        if desc.usage.intersects(WRITABLE_STORAGE_TEXTURE_USES) {
+            self.spare_buffers.note_storage_resource();
+        }
         super::Texture {
             inner: super::TextureInner::Renderbuffer {
                 raw: glow::NativeRenderbuffer(name),
@@ -196,6 +209,10 @@ impl super::Device {
         desc: &crate::BufferDescriptor,
         drop_callback: Option<crate::DropCallback>,
     ) -> super::Buffer {
+        // Turu (R1b): track writable storage buffers so shared render-pass CBs stay sound.
+        if desc.usage.intersects(WRITABLE_STORAGE_BUFFER_USES) {
+            self.spare_buffers.note_storage_resource();
+        }
         let target = if desc.usage.contains(wgt::BufferUses::INDEX) {
             glow::ELEMENT_ARRAY_BUFFER
         } else {
@@ -616,6 +633,10 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::BufferDescriptor,
     ) -> Result<super::Buffer, crate::DeviceError> {
+        // Turu (R1b): track writable storage buffers so shared render-pass CBs stay sound.
+        if desc.usage.intersects(WRITABLE_STORAGE_BUFFER_USES) {
+            self.spare_buffers.note_storage_resource();
+        }
         let target = if desc.usage.contains(wgt::BufferUses::INDEX) {
             glow::ELEMENT_ARRAY_BUFFER
         } else {
@@ -871,6 +892,10 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::TextureDescriptor,
     ) -> Result<super::Texture, crate::DeviceError> {
+        // Turu (R1b): track writable storage textures so shared render-pass CBs stay sound.
+        if desc.usage.intersects(WRITABLE_STORAGE_TEXTURE_USES) {
+            self.spare_buffers.note_storage_resource();
+        }
         let gl = &self.shared.context.lock();
 
         let render_usage = wgt::TextureUses::COLOR_TARGET
@@ -1265,6 +1290,7 @@ impl crate::Device for super::Device {
             cmd_buffer: self.spare_buffers.take(),
             state: Default::default(),
             private_caps: self.shared.private_caps,
+            workarounds: self.shared.workarounds,
             counters: Arc::clone(&self.counters),
             spare_buffers: Arc::clone(&self.spare_buffers),
         })

@@ -2302,10 +2302,11 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // Turu (R1b): when the backend never emits transition barriers and resets per-pass state
-    // cleanly (Metal, Noop), and this pass cannot trigger any Pre-Pass work (no prior discards,
-    // no pass-level or in-pass queries, no indirect draw validation), keep consecutive render
-    // passes in the same open command buffer instead of closing and opening one per pass.
+    // Turu (R1b): when the backend emits no transition barriers for this encoder and resets
+    // per-pass state cleanly (Metal, Noop, and GLES without writable storage resources), and this
+    // pass cannot trigger any Pre-Pass work (no prior discards, no pass-level or in-pass queries,
+    // no indirect draw validation), keep consecutive render passes in the same open command buffer
+    // instead of closing and opening one per pass.
     let share_command_buffer = parent_state
         .raw_encoder
         .raw
@@ -2762,6 +2763,24 @@ pub(super) fn encode_render_pass(
         );
         tracker.buffers.set_from_usage_scope(&scope.buffers);
         tracker.textures.set_from_usage_scope(&scope.textures);
+        debug_assert!(
+            {
+                let mut buf_iter = tracker
+                    .buffers
+                    .pending_transitions()
+                    .iter()
+                    .map(|p| p.usage.clone());
+                let mut tex_iter = tracker
+                    .textures
+                    .pending_transitions()
+                    .iter()
+                    .map(|p| p.usage.clone());
+                !encoder
+                    .raw
+                    .needs_transition_barriers(&mut buf_iter, &mut tex_iter)
+            },
+            "shared render pass command buffer unexpectedly needed transition barriers"
+        );
         tracker.buffers.clear_transitions();
         tracker.textures.clear_transitions();
         return Ok(());

@@ -1669,6 +1669,13 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// resets all per-pass encoder state cleanly.
     const CAN_SHARE_RENDER_PASS_COMMAND_BUFFER: bool = false;
 
+    /// Turu: dynamic query for whether consecutive render passes on this encoder may share one
+    /// open command buffer. Defaults to [`Self::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER`]; GLES
+    /// overrides this when no writable storage resources exist on the device.
+    fn can_share_render_pass_command_buffer(&self) -> bool {
+        Self::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER
+    }
+
     /// Turu: whether this encoder emits any commands for the given resource transitions.
     ///
     /// Backends that ignore most transitions (such as GLES, which only synchronizes storage

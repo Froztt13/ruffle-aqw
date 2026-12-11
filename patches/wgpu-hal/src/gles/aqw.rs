@@ -86,13 +86,14 @@ pub(super) fn stats_enabled() -> bool {
     false
 }
 
-/// The levers of G2 and G5 (`RUFFLE_GL_LEVERS`, asked once): a comma-separated list of `fbo`
-/// (G2a: detach only stale attachments), `state` (G2b: skip calls that set what's already set),
-/// `current` (G5b: `AdapterContext::hold` keeps the EGL context current through a frame) and
-/// `recycle` (G5c: emptied command buffers are reused, [`SpareBuffers`]). Unset: `fbo` and
-/// `state`; `current` and `recycle` gained nothing measurable on a phone (ANGLE over Vulkan,
-/// docs/GL_RENDERER_PROPOSAL.md in Turu, G5), so they're only on when named. `none` (or empty):
-/// none, the replay and locking as upstream wgpu has them.
+/// The levers of G2, G5, and R1b (`RUFFLE_GL_LEVERS`, asked once): a comma-separated list of
+/// `fbo` (G2a: detach only stale attachments), `state` (G2b: skip calls that set what's already
+/// set), `current` (G5b: `AdapterContext::hold` keeps the EGL context current through a frame),
+/// `recycle` (G5c: emptied command buffers are reused, [`SpareBuffers`]) and `share_cb` (R1b:
+/// consecutive render passes share one command buffer when no writable storage resources exist).
+/// Unset: `fbo`, `state` and `share_cb`; `current` and `recycle` gained nothing measurable on a
+/// phone (ANGLE over Vulkan, docs/GL_RENDERER_PROPOSAL.md in Turu, G5), so they're only on when
+/// named. `none` (or empty): none, the replay and locking as upstream wgpu has them.
 ///
 /// `RUFFLE_GL_AB=<lever>,<seconds>` flips one lever in every other window of `<seconds>`, and
 /// logs each switch: an A/B run in one session, in the same room with the same players (a new
@@ -104,6 +105,7 @@ pub(super) struct Levers {
     #[cfg_attr(any(windows, webgl), allow(dead_code, reason = "only EGL holds"))]
     pub current: bool,
     pub recycle: bool,
+    pub share_cb: bool,
 }
 
 pub(super) fn levers() -> Levers {
@@ -119,6 +121,7 @@ pub(super) fn levers() -> Levers {
                     state: has("state"),
                     current: has("current"),
                     recycle: has("recycle"),
+                    share_cb: has("share_cb"),
                 }
             }
         });
@@ -134,6 +137,7 @@ impl Levers {
         state: true,
         current: false,
         recycle: false,
+        share_cb: true,
     };
 
     fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
@@ -142,6 +146,7 @@ impl Levers {
             "state" => Some(&mut self.state),
             "current" => Some(&mut self.current),
             "recycle" => Some(&mut self.recycle),
+            "share_cb" => Some(&mut self.share_cb),
             _ => None,
         }
     }
@@ -206,11 +211,16 @@ mod ab {
 /// encoder: wgpu-core pools its encoders, so anything kept per encoder grows with that pool
 /// (Mugetsu's D3D12 recycling grew to gigabytes over a session before it was capped).
 #[derive(Default)]
-pub(super) struct SpareBuffers(parking_lot::Mutex<Vec<super::CommandBuffer>>);
+pub(super) struct SpareBuffers {
+    buffers: parking_lot::Mutex<Vec<super::CommandBuffer>>,
+    /// Turu (R1b): set once any buffer or texture with writable storage usage is created on
+    /// this device, disabling shared render-pass command buffers when `MEMORY_BARRIERS` is set.
+    has_storage_resources: core::sync::atomic::AtomicBool,
+}
 
 impl core::fmt::Debug for SpareBuffers {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "SpareBuffers({})", self.0.lock().len())
+        write!(f, "SpareBuffers({})", self.buffers.lock().len())
     }
 }
 
@@ -222,12 +232,24 @@ impl SpareBuffers {
     const MAX_DATA_BYTES: usize = 16 * 1024;
     const MAX_QUERIES: usize = 64;
 
+    /// Turu (R1b): records that a writable storage buffer or texture was created on this device.
+    pub fn note_storage_resource(&self) {
+        self.has_storage_resources
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Turu (R1b): whether any writable storage buffer or texture has been created on this device.
+    pub fn has_storage_resources(&self) -> bool {
+        self.has_storage_resources
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
     /// An empty command buffer, a kept one if there is one.
     pub fn take(&self) -> super::CommandBuffer {
         if !levers().recycle {
             return Default::default();
         }
-        let buffer = self.0.lock().pop();
+        let buffer = self.buffers.lock().pop();
         match buffer {
             Some(buffer) => {
                 note_reused();
@@ -242,7 +264,7 @@ impl SpareBuffers {
         if !levers().recycle {
             return;
         }
-        let room = Self::MAX.saturating_sub(self.0.lock().len());
+        let room = Self::MAX.saturating_sub(self.buffers.lock().len());
         let kept: Vec<_> = buffers
             .filter(|b| {
                 b.commands.capacity() <= Self::MAX_COMMANDS
@@ -259,7 +281,7 @@ impl SpareBuffers {
                 b
             })
             .collect();
-        let mut spare = self.0.lock();
+        let mut spare = self.buffers.lock();
         let room = Self::MAX.saturating_sub(spare.len());
         spare.extend(kept.into_iter().take(room));
     }
