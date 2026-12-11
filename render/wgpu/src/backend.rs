@@ -535,7 +535,24 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.cab_recycler.clear();
         self.texture_pool.clear_idle();
         self.offscreen_texture_pool.clear_idle();
-        crate::release_gpu_memory(&self.descriptors);
+        if crate::device_lost().is_some() {
+            return;
+        }
+        // AQW build (Turu): when evicted shapes are queued in `mesh_arena`/`uniform_arena`,
+        // submit any pending uploads/draws and wait for the GPU to finish so empty arena chunks
+        // are released right away (including on hidden tabs that never call `submit_frame`:
+        // TURU-DESKTOP-6). Skip the extra submit/poll when nothing is pending.
+        if self.mesh_arena.has_pending() || self.uniform_arena.has_pending() {
+            let _ = self.active_frame.submit_direct(&self.descriptors);
+            crate::release_gpu_memory(&self.descriptors);
+            let released =
+                self.mesh_arena.release_all_pending() + self.uniform_arena.release_all_pending();
+            if released > 0 {
+                crate::release_gpu_memory(&self.descriptors);
+            }
+        } else {
+            crate::release_gpu_memory(&self.descriptors);
+        }
     }
 
     /// AQW build: creates a texture; if the GPU is out of memory (2 GB laptop cards in crowded

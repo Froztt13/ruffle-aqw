@@ -313,6 +313,28 @@ impl BufferArena {
         }
     }
 
+    /// AQW build (Turu): whether any freed ranges are waiting in `pending`.
+    pub fn has_pending(&self) -> bool {
+        !self.inner.lock().expect("arena lock").pending.is_empty()
+    }
+
+    /// AQW build (Turu): drains every pending release immediately, freeing empty GPU chunks.
+    ///
+    /// Call only after every recorded command referencing this arena has been submitted and the
+    /// GPU has finished executing them (e.g. `ActiveFrame::submit_direct` followed by
+    /// `release_gpu_memory`). Needed for `aqw_trim_memory` on hidden tabs that do not render
+    /// frames (and thus never call `end_frame`) as well as immediate VRAM reclamation under
+    /// pressure (Sentry TURU-DESKTOP-6).
+    pub fn release_all_pending(&self) -> usize {
+        let mut inner = self.inner.lock().expect("arena lock");
+        let mut count = 0;
+        while let Some((_, chunk, range)) = inner.pending.pop_front() {
+            inner.release(chunk, range);
+            count += 1;
+        }
+        count
+    }
+
     /// (chunks, reserved bytes, used bytes), for the perf log.
     pub fn stats(&self) -> (usize, u64, u64) {
         let inner = self.inner.lock().expect("arena lock");
