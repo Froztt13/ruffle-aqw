@@ -477,7 +477,11 @@ impl super::Instance {
                 .flags(vk::AndroidSurfaceCreateFlagsKHR::empty())
                 .window(window);
 
-            unsafe { a_loader.create_android_surface(&info, None) }.expect("AndroidSurface failed")
+            // AQW build (Turu): return InstanceError instead of panicking on
+            // ERROR_NATIVE_WINDOW_IN_USE_KHR during slot surface handoff (Sentry TURU-ANDROID-7).
+            unsafe { a_loader.create_android_surface(&info, None) }.map_err(|err| {
+                crate::InstanceError::with_source(String::from("AndroidSurface failed"), err)
+            })?
         };
 
         Ok(self.create_surface_from_vk_surface_khr(surface, None))

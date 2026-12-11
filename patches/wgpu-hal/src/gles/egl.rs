@@ -184,16 +184,21 @@ struct EglContext {
 }
 
 impl EglContext {
-    fn make_current(&self) {
+    fn try_make_current(&self) -> Result<(), khronos_egl::Error> {
         self.instance
             .make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
-            .unwrap();
+    }
+
+    fn make_current(&self) {
+        self.try_make_current().unwrap();
     }
 
     fn unmake_current(&self) {
-        self.instance
-            .make_current(self.display, None, None, None)
-            .unwrap();
+        // AQW build (Turu): log instead of panicking in Drop/teardown paths (matching
+        // `AdapterContextLock::drop`).
+        if let Err(err) = self.instance.make_current(self.display, None, None, None) {
+            log::error!("Failed to release EGL context: {err:?}");
+        }
     }
 }
 
@@ -211,6 +216,10 @@ pub struct AdapterContext {
     /// If the outer [`AdapterContextHold`] drops while any held lock is still alive, unlocking
     /// is deferred until the last held lock drops so no `&glow::Context` outlives the mutex lock.
     held_locks: AtomicUsize,
+    /// AQW build (Turu): set if `Surface::present()` had to unbind a held EGL context after
+    /// `make_current(pbuffer)` failed, so the next `held_here()` re-binds it instead of issuing
+    /// GL calls with no current context.
+    hold_unbound: core::sync::atomic::AtomicBool,
 }
 
 /// AQW build (Turu, GL G5b): a number for the calling thread, never 0, unique among the threads
@@ -272,9 +281,15 @@ impl Drop for AdapterContext {
         // NOTE: This is only set to `None` by `Adapter::new_external` which
         // requires the context to be current when anything that may be holding
         // the `Arc<AdapterShared>` is dropped.
-        let _guard = self.egl.as_ref().map(|egl| {
-            egl.make_current();
-            CurrentGuard(egl)
+        let _guard = self.egl.as_ref().and_then(|egl| {
+            // AQW build (Turu): never panic inside Drop if the EGL display/context is already lost.
+            match egl.try_make_current() {
+                Ok(()) => Some(CurrentGuard(egl)),
+                Err(err) => {
+                    log::error!("Failed to make EGL context current on drop: {err:?}");
+                    None
+                }
+            }
         });
         let glow = self.glow.get_mut();
         // SAFETY: Field not used after this.
@@ -338,6 +353,7 @@ impl AdapterContext {
     /// Must only be called once for a hold created by [`Self::hold`], on the holding thread,
     /// after `held_by` has been cleared to 0 and `held_locks` has reached 0.
     unsafe fn release_hold(&self) {
+        self.hold_unbound.store(false, Ordering::Release);
         if let Some(egl) = &self.egl {
             egl.unmake_current();
         }
@@ -416,6 +432,14 @@ impl AdapterContext {
         if self.held_by.load(Ordering::Acquire) != this_thread() {
             return None;
         }
+        if self.hold_unbound.load(Ordering::Acquire) {
+            if let Some(egl) = &self.egl {
+                match egl.try_make_current() {
+                    Ok(()) => self.hold_unbound.store(false, Ordering::Release),
+                    Err(err) => log::error!("Failed to re-bind held EGL context: {err:?}"),
+                }
+            }
+        }
         self.held_locks.fetch_add(1, Ordering::Relaxed);
         // SAFETY: this thread holds the mutex through its hold (which leaked the guard), so
         // no other thread can reach the context until both the hold and all `GlowRef::Held`
@@ -464,6 +488,7 @@ impl AdapterContext {
         egl.make_current();
         // The mutex stays locked until the hold ends (`force_unlock` in its drop).
         MutexGuard::leak(guard);
+        self.hold_unbound.store(false, Ordering::Release);
         self.held_by.store(this_thread(), Ordering::Release);
         Some(AdapterContextHold {
             context: self,
@@ -1210,6 +1235,7 @@ impl crate::Instance for Instance {
                     egl: Some(inner.egl.clone()),
                     held_by: AtomicUsize::new(0),
                     held_locks: AtomicUsize::new(0),
+                    hold_unbound: core::sync::atomic::AtomicBool::new(false),
                 },
                 self.options.clone(),
             )
@@ -1241,6 +1267,7 @@ impl super::Adapter {
                     egl: None,
                     held_by: AtomicUsize::new(0),
                     held_locks: AtomicUsize::new(0),
+                    hold_unbound: core::sync::atomic::AtomicBool::new(false),
                 },
                 options,
             )
@@ -1348,16 +1375,20 @@ impl Surface {
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
-        self.egl
+        let swap_result = self
+            .egl
             .instance
             .swap_buffers(self.egl.display, sc.surface)
             .map_err(|e| {
                 log::error!("swap_buffers failed: {e}");
                 crate::SurfaceError::Lost
-                // TODO: should we unset the current context here?
-            })?;
+            });
         // AQW build (Turu, GL G5b): inside a hold the context stays current (on its pbuffer).
-        let released = if context.is_held_here() {
+        // Always release the swapchain surface even if `swap_buffers` failed: leaving the EGL
+        // context current on this thread causes `EGL_BAD_ACCESS` on the next thread's
+        // `AdapterContext::lock()` (Sentry TURU-ANDROID-7).
+        let held_here = context.is_held_here();
+        let released = if held_here {
             self.egl.instance.make_current(
                 self.egl.display,
                 self.egl.pbuffer,
@@ -1369,10 +1400,18 @@ impl Surface {
                 .instance
                 .make_current(self.egl.display, None, None, None)
         };
-        released.map_err(|e| {
-            log::error!("make_current(null) failed: {e}");
-            crate::SurfaceError::Lost
-        })?;
+        if let Err(e) = released {
+            log::error!("make_current(release) failed: {e}");
+            if held_here {
+                context.hold_unbound.store(true, Ordering::Release);
+                let _ = self
+                    .egl
+                    .instance
+                    .make_current(self.egl.display, None, None, None);
+            }
+            return Err(crate::SurfaceError::Lost);
+        }
+        swap_result?;
 
         Ok(())
     }
@@ -1612,10 +1651,10 @@ impl crate::Surface for Surface {
 
     unsafe fn unconfigure(&self, device: &super::Device) {
         if let Some((surface, wl_window)) = unsafe { self.unconfigure_impl(device) } {
-            self.egl
-                .instance
-                .destroy_surface(self.egl.display, surface)
-                .unwrap();
+            // AQW build (Turu): log instead of panicking if the EGL surface/display is already lost.
+            if let Err(err) = self.egl.instance.destroy_surface(self.egl.display, surface) {
+                log::error!("Failed to destroy EGL surface on unconfigure: {err:?}");
+            }
             if let Some(window) = wl_window {
                 wayland_sys::ffi_dispatch!(
                     wayland_sys::egl::wayland_egl_handle(),

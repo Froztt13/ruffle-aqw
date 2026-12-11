@@ -397,21 +397,30 @@ impl Swapchain for NativeSwapchain {
 
         // We cannot take this by value, as the function returns `self`.
         for semaphore in self.acquire_semaphores.drain(..) {
-            let arc_removed = Arc::into_inner(semaphore).expect(
-                "Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture",
-            );
-            let mutex_removed = arc_removed.into_inner();
-
-            unsafe { mutex_removed.destroy(&device.shared.raw) };
+            // AQW build (Turu): when the GPU device is lost (Sentry TURU-ANDROID-K), a
+            // SurfaceTexture may still hold a clone of the semaphore Arc during teardown.
+            // Only destroy the Vulkan semaphore if this is the last reference instead of
+            // panicking and aborting the process.
+            if let Some(arc_removed) = Arc::into_inner(semaphore) {
+                let mutex_removed = arc_removed.into_inner();
+                unsafe { mutex_removed.destroy(&device.shared.raw) };
+            } else {
+                log::warn!(
+                    "SwapchainAcquireSemaphore still referenced during release_resources; skipping destroy"
+                );
+            }
         }
 
         for semaphore in self.present_semaphores.drain(..) {
-            let arc_removed = Arc::into_inner(semaphore).expect(
-                "Trying to destroy a SwapchainPresentSemaphores that is still in use by a SurfaceTexture",
-            );
-            let mutex_removed = arc_removed.into_inner();
-
-            unsafe { mutex_removed.destroy(&device.shared.raw) };
+            // AQW build (Turu): match the acquire_semaphores guard above (Sentry TURU-ANDROID-K).
+            if let Some(arc_removed) = Arc::into_inner(semaphore) {
+                let mutex_removed = arc_removed.into_inner();
+                unsafe { mutex_removed.destroy(&device.shared.raw) };
+            } else {
+                log::warn!(
+                    "SwapchainPresentSemaphores still referenced during release_resources; skipping destroy"
+                );
+            }
         }
     }
 
