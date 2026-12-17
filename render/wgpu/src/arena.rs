@@ -5,6 +5,7 @@
 //! driver object with its own overhead, scattered over GPU memory blocks (7.4 GB reserved for
 //! 2.5 GB used). Here shapes get slices of large chunks instead, and give them back when freed.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -42,7 +43,9 @@ impl Drop for ArenaSlice {
             // Commands recorded (or submitted but unfinished) may still read this range, so
             // it is only reused once that work is done (see `BufferArena::end_frame`).
             let frame = arena.frame;
-            arena.pending.push((frame, self.chunk, self.range.clone()));
+            arena
+                .pending
+                .push_back((frame, self.chunk, self.range.clone()));
         }
     }
 }
@@ -73,7 +76,7 @@ struct ArenaInner {
     chunk_size: wgpu::BufferAddress,
     chunks: Vec<Option<Chunk>>,
     /// Freed ranges waiting for the GPU: (frame freed in, chunk, range).
-    pending: Vec<(u64, usize, Range<wgpu::BufferAddress>)>,
+    pending: VecDeque<(u64, usize, Range<wgpu::BufferAddress>)>,
     frame: u64,
     /// Debug builds: every allocated range, to catch overlaps.
     #[cfg(debug_assertions)]
@@ -141,7 +144,7 @@ impl BufferArena {
                 alignment: alignment.max(wgpu::COPY_BUFFER_ALIGNMENT),
                 chunk_size,
                 chunks: Vec::new(),
-                pending: Vec::new(),
+                pending: VecDeque::new(),
                 frame: 0,
                 #[cfg(debug_assertions)]
                 live: Default::default(),
@@ -277,13 +280,15 @@ impl BufferArena {
         ) else {
             return Err(ArenaOutOfMemory);
         };
-        if data.len() as wgpu::BufferAddress == size {
-            view.copy_from_slice(data);
-        } else {
-            let mut padded = vec![0; (data_start - start) as usize];
-            padded.extend_from_slice(data);
-            padded.resize(size as usize, 0);
-            view.copy_from_slice(&padded);
+        // Turu (R6): write directly into the mapped staging view without a temporary padded `Vec`.
+        let lead = (data_start - start) as usize;
+        let end = lead + data.len();
+        if lead > 0 {
+            view.slice(..lead).fill(0);
+        }
+        view.slice(lead..end).copy_from_slice(data);
+        if end < view.len() {
+            view.slice(end..).fill(0);
         }
         drop(view);
         Ok(Some(slice))
@@ -295,16 +300,39 @@ impl BufferArena {
         let mut inner = self.inner.lock().expect("arena lock");
         inner.frame += 1;
         let frame = inner.frame;
-        let ready: Vec<_> = {
-            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.pending)
-                .into_iter()
-                .partition(|(freed, _, _)| freed + REUSE_DELAY_FRAMES <= frame);
-            inner.pending = waiting;
-            ready
-        };
-        for (_, chunk, range) in ready {
-            inner.release(chunk, range);
+        // Turu (R6): `pending` is pushed in monotonically non-decreasing `frame` order, so
+        // popping ready entries from the front is O(ready) with zero allocations.
+        while inner
+            .pending
+            .front()
+            .is_some_and(|(freed, _, _)| freed + REUSE_DELAY_FRAMES <= frame)
+        {
+            if let Some((_, chunk, range)) = inner.pending.pop_front() {
+                inner.release(chunk, range);
+            }
         }
+    }
+
+    /// AQW build (Turu): whether any freed ranges are waiting in `pending`.
+    pub fn has_pending(&self) -> bool {
+        !self.inner.lock().expect("arena lock").pending.is_empty()
+    }
+
+    /// AQW build (Turu): drains every pending release immediately, freeing empty GPU chunks.
+    ///
+    /// Call only after every recorded command referencing this arena has been submitted and the
+    /// GPU has finished executing them (e.g. `ActiveFrame::submit_direct` followed by
+    /// `release_gpu_memory`). Needed for `aqw_trim_memory` on hidden tabs that do not render
+    /// frames (and thus never call `end_frame`) as well as immediate VRAM reclamation under
+    /// pressure (Sentry TURU-DESKTOP-6).
+    pub fn release_all_pending(&self) -> usize {
+        let mut inner = self.inner.lock().expect("arena lock");
+        let mut count = 0;
+        while let Some((_, chunk, range)) = inner.pending.pop_front() {
+            inner.release(chunk, range);
+            count += 1;
+        }
+        count
     }
 
     /// (chunks, reserved bytes, used bytes), for the perf log.

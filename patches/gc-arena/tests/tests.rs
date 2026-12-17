@@ -1246,6 +1246,60 @@ fn lesser_aligned_prefix_has_same_ptr() {
 }
 
 #[test]
+fn inspect_visit_edges_and_type_name() {
+    use gc_arena::inspect::{EdgeKind, RawEdgeVisitor, type_name, visit_edges};
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct Leaf(u32);
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct Node<'gc> {
+        strong: Gc<'gc, Leaf>,
+        weak: GcWeak<'gc, Leaf>,
+    }
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct Root<'gc> {
+        node: Gc<'gc, Node<'gc>>,
+    }
+
+    struct Recorder(Vec<(*const (), EdgeKind)>);
+    impl RawEdgeVisitor for Recorder {
+        fn visit_edge(&mut self, value_ptr: *const (), kind: EdgeKind) {
+            self.0.push((value_ptr, kind));
+        }
+    }
+
+    let arena = Arena::<Rootable![Root<'_>]>::new(|mc| {
+        let leaf = Gc::new(mc, Leaf(7));
+        let weak = Gc::downgrade(leaf);
+        Root {
+            node: Gc::new(mc, Node { strong: leaf, weak }),
+        }
+    });
+
+    arena.mutate(|_, root| {
+        let node_ptr = Gc::as_ptr(root.node).cast::<()>();
+        let leaf_ptr = Gc::as_ptr(root.node.strong).cast::<()>();
+
+        let mut recorder = Recorder(Vec::new());
+        // SAFETY: `node_ptr` comes from a live `Gc` and no collection runs during this call.
+        unsafe { visit_edges(node_ptr, &mut recorder) };
+        assert_eq!(
+            recorder.0,
+            vec![(leaf_ptr, EdgeKind::Strong), (leaf_ptr, EdgeKind::Weak)]
+        );
+
+        // SAFETY: `node_ptr` comes from a live `Gc` in this arena.
+        let name = unsafe { type_name(node_ptr) };
+        assert!(name.contains("Node"), "unexpected type_name: {name}");
+    });
+}
+
+#[test]
 fn ui() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");

@@ -78,6 +78,7 @@ pub(crate) use self::{
     },
 };
 
+pub(crate) use allocator::trim_all as trim_command_allocators;
 pub(crate) use allocator::CommandAllocator;
 
 /// cbindgen:ignore
@@ -769,7 +770,9 @@ impl InnerCommandEncoder {
     /// If the command encoder was already open, does nothing.
     ///
     /// In both cases, returns a reference to the raw encoder.
-    fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+    pub(super) fn open_if_closed(
+        &mut self,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_open {
             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
             unsafe { self.raw.begin_encoding(hal_label) }
@@ -1051,6 +1054,30 @@ impl CommandEncoder {
         Self::drain_barriers(raw, base, snatch_guard);
     }
 
+    /// Turu (R1a): returns whether the backend needs transition barriers for `base`'s pending
+    /// transitions. Clears pending transitions and returns `false` when the backend emits no
+    /// commands for them (Metal, Noop, and GLES for non-storage transitions).
+    fn has_pending_barriers(raw: &dyn hal::DynCommandEncoder, base: &mut Tracker) -> bool {
+        if !raw.has_transition_barriers() {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return false;
+        }
+        let buf_pending = base.buffers.pending_transitions();
+        let tex_pending = base.textures.pending_transitions();
+        if buf_pending.is_empty() && tex_pending.is_empty() {
+            return false;
+        }
+        let mut buf_iter = buf_pending.iter().map(|p| p.usage.clone());
+        let mut tex_iter = tex_pending.iter().map(|p| p.usage.clone());
+        if !raw.needs_transition_barriers(&mut buf_iter, &mut tex_iter) {
+            base.buffers.clear_transitions();
+            base.textures.clear_transitions();
+            return false;
+        }
+        true
+    }
+
     /// AQW build: like [`Self::drain_barriers`], but only opens a command buffer on `encoder`
     /// (with `label`) when there are barriers to record. Returns whether it opened one.
     pub(crate) fn drain_barriers_into_new_pass(
@@ -1059,14 +1086,15 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
         label: Option<&str>,
     ) -> Result<bool, DeviceError> {
+        if !Self::has_pending_barriers(encoder.raw.as_ref(), base) {
+            return Ok(false);
+        }
+
         let buffer_barriers = base
             .buffers
             .drain_transitions(snatch_guard)
             .collect::<Vec<_>>();
         let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
-        if buffer_barriers.is_empty() && transitions.is_empty() {
-            return Ok(false);
-        }
         let texture_barriers = transitions
             .into_iter()
             .enumerate()
@@ -1086,6 +1114,10 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("drain_barriers");
+
+        if !Self::has_pending_barriers(raw, base) {
+            return;
+        }
 
         let buffer_barriers = base
             .buffers

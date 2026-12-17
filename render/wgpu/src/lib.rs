@@ -664,7 +664,20 @@ pub mod perf_counters {
     pub const BITMAP_NEW: usize = 60;
     pub const CAB_TEXTURE_NEW: usize = 61;
     pub const CAB_TEXTURE_REUSED: usize = 62;
-    const LEN: usize = 63;
+    /// Turu (docs/GL_RENDERER_PROPOSAL.md in Turu, step 3, a measurement): the command
+    /// renderer's draws by kind (a shape's solid-colour, gradient and bitmap fills; quads:
+    /// bitmaps, layers, masks, rectangles, lines), the draws with nothing set since the draw
+    /// before in their pass (only their geometry and transform differ: what batching on the
+    /// CPU would join to the draw before), of which solid-colour, and those solid-colour
+    /// draws' indices (the vertices such batching would transform on the CPU).
+    pub const DRAWS_COLOR: usize = 63;
+    pub const DRAWS_GRADIENT: usize = 64;
+    pub const DRAWS_BITMAP_FILL: usize = 65;
+    pub const DRAWS_QUAD: usize = 66;
+    pub const DRAWS_SAME_STATE: usize = 67;
+    pub const DRAWS_SAME_STATE_COLOR: usize = 68;
+    pub const SAME_STATE_COLOR_INDICES: usize = 69;
+    const LEN: usize = 70;
     pub const NAMES: [&str; LEN] = [
         "passes",
         "layer",
@@ -729,6 +742,13 @@ pub mod perf_counters {
         "bitmap_new",
         "cab_texture_new",
         "cab_texture_reused",
+        "draws_color",
+        "draws_gradient",
+        "draws_bitmap_fill",
+        "draws_quad",
+        "draws_same_state",
+        "draws_same_state_color",
+        "same_state_color_indices",
     ];
 
     static COUNTS: [AtomicU32; LEN] = [const { AtomicU32::new(0) }; LEN];
@@ -899,8 +919,67 @@ pub(crate) fn catch_out_of_memory<R>(device: &wgpu::Device, f: impl FnOnce() -> 
 /// buffers waiting on wgpu's background drop thread).
 pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
     let _ = descriptors.device.poll(wgpu::PollType::wait_indefinitely());
+    // Turu: not while this thread holds the GL context (`with_gl_context_held`): the drop
+    // thread waits for the hold to end, so this would wait its 2 s for nothing. The drops
+    // finish right after the hold.
     #[cfg(not(target_family = "wasm"))]
-    wgpu_core::aqw_flush_encoder_drops();
+    {
+        if !GL_HELD.with(std::cell::Cell::get) {
+            wgpu_core::aqw_flush_encoder_drops();
+        }
+        // Turu (R3): drop excess pooled command encoders (Vulkan VkCommandPool / D3D12
+        // ID3D12CommandAllocator) on memory pressure / Free Memory Now. Safe even while `GL_HELD`
+        // is true because `gles::CommandEncoder::drop` clears CPU-side buffers without locking the
+        // GL context.
+        wgpu_core::aqw_trim_command_encoders(16);
+    }
+}
+
+thread_local! {
+    /// Turu: whether this thread is inside `with_gl_context_held`.
+    static GL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turu (docs/GL_RENDERER_PROPOSAL.md in Turu, "Step 1"): the GL errors seen since the last
+/// call, by name, with how many of wgpu-hal's once-a-second checks found each. A failed GL call
+/// only sets a flag, and the picture goes wrong with nothing in the log: the frontend logs these.
+/// Empty without OpenGL.
+pub fn take_gl_errors() -> Vec<(&'static str, u64)> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        wgpu::hal::gles::aqw_take_errors()
+            .into_iter()
+            .map(|(code, count)| (wgpu::hal::gles::aqw_error_name(code), count))
+            .collect()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    Vec::new()
+}
+
+/// Turu (docs/GL_RENDERER_PROPOSAL.md in Turu, G5b): runs `f` with the GL context held on this
+/// thread (`wgpu_hal::gles::AdapterContext::hold`): every lock of the context inside it, ~70
+/// in a phone's frame, then neither makes the context current nor releases it (releasing may
+/// flush). Other threads that lock the context (wgpu's encoder drop thread) wait until `f`
+/// returns, so `f` must not wait on them: a frame's rendering and its submit, not a surface's
+/// configure or present. Only `f` on other backends, on Windows
+/// (WGL), Apple's systems (wgpu builds no OpenGL there) and the web, or without `current` in
+/// `RUFFLE_GL_LEVERS` (the default).
+pub fn with_gl_context_held<R>(device: &wgpu::Device, f: impl FnOnce() -> R) -> R {
+    #[cfg(not(any(windows, target_vendor = "apple", target_family = "wasm")))]
+    {
+        // SAFETY: the hal device is only used to reach its context, which is only locked.
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Gles>() };
+        let _hold = hal.as_ref().and_then(|device| device.context().hold());
+        let was_held = GL_HELD.with(|held| held.replace(_hold.is_some() || held.get()));
+        let result = f();
+        GL_HELD.with(|held| held.set(was_held));
+        result
+    }
+    #[cfg(any(windows, target_vendor = "apple", target_family = "wasm"))]
+    {
+        let _ = device;
+        f()
+    }
 }
 
 /// AQW build: running out of GPU memory is not fatal.
@@ -932,6 +1011,68 @@ pub(crate) mod gpu_oom {
 
     /// How long after an out-of-memory error its follow-up validation errors are tolerated.
     const TOLERANCE: Duration = Duration::from_secs(3);
+
+    /// Minimum interval between `make_room` retries on shape-upload OOM: once idle textures have
+    /// been freed in a burst, repeating the stall on every shape in the same frame frees nothing.
+    const MAKE_ROOM_COOLDOWN: Duration = Duration::from_secs(1);
+
+    /// Minimum interval between GPU-OOM skip warnings (matching `try_staging_write`): an OOM
+    /// frame skips dozens of allocations, and on Android each warning is a Sentry breadcrumb.
+    const OOM_WARN_EVERY: Duration = Duration::from_secs(5);
+
+    /// Resource category for rate-limited GPU OOM skip warnings.
+    #[derive(Clone, Copy)]
+    pub enum OomResource {
+        ShapeGradients = 0,
+        ShapeBuffers = 1,
+        Bitmap = 2,
+    }
+
+    impl OomResource {
+        fn label(self) -> &'static str {
+            match self {
+                Self::ShapeGradients => "shape gradients",
+                Self::ShapeBuffers => "shape buffers",
+                Self::Bitmap => "bitmaps",
+            }
+        }
+    }
+
+    /// Whether a GPU allocation that hit OOM should free idle textures and retry once.
+    ///
+    /// Returns `false` when the device is already lost or `make_room` already ran recently.
+    pub fn should_make_room() -> bool {
+        if device_lost().is_some() {
+            return false;
+        }
+        static LAST_MAKE_ROOM: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut last) = LAST_MAKE_ROOM.lock() else {
+            return false;
+        };
+        if last.is_some_and(|t| t.elapsed() < MAKE_ROOM_COOLDOWN) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    /// Rate-limited warning when a GPU allocation fails due to OOM and is skipped.
+    pub fn warn_resource_skipped(kind: OomResource) {
+        static SKIPPED: Mutex<[(Option<Instant>, u32); 3]> = Mutex::new([(None, 0); 3]);
+        if let Ok(mut slots) = SKIPPED.lock() {
+            let slot = &mut slots[kind as usize];
+            slot.1 += 1;
+            if slot.0.is_none_or(|last| last.elapsed() >= OOM_WARN_EVERY) {
+                tracing::warn!(
+                    target: "ruffle_aqw_perf",
+                    "GPU out of memory for {}; {} skipped since the last report",
+                    kind.label(),
+                    slot.1
+                );
+                *slot = (Some(Instant::now()), 0);
+            }
+        }
+    }
 
     pub fn install_error_handler(device: &wgpu::Device) {
         // AQW build: the GPU can drop the device (wgpu loses it when the driver runs out of
@@ -1025,17 +1166,23 @@ pub fn transient_textures_enabled() -> bool {
     TEXTURE_KINDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// AQW build: GPU memory blocks of their own for textures that come and go all the time
-/// (pooled layers): see `wgpu_core::aqw_texture_kind`.
-pub(crate) const TRANSIENT_TEXTURES: u8 = 1;
-/// AQW build: the same for textures that live as long as some object (cacheAsBitmap).
-pub(crate) const CACHED_TEXTURES: u8 = 2;
+/// AQW build: GPU memory pool classification for textures created inside [`texture_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureKind {
+    /// Textures that come and go all the time (pooled layers).
+    Transient,
+    /// Textures that live as long as some object (`cacheAsBitmap`).
+    Cached,
+}
 
-/// AQW build: textures created inside `f` get GPU memory blocks of their own for their `kind`
-/// (`TRANSIENT_TEXTURES` or `CACHED_TEXTURES`).
-pub(crate) fn texture_kind<R>(kind: u8, f: impl FnOnce() -> R) -> R {
+/// AQW build: textures created inside `f` get GPU memory blocks of their own for their `kind`.
+pub(crate) fn texture_kind<R>(kind: TextureKind, f: impl FnOnce() -> R) -> R {
     #[cfg(not(target_family = "wasm"))]
     if transient_textures_enabled() {
+        let kind = match kind {
+            TextureKind::Transient => wgpu_core::AqwTextureKind::Transient,
+            TextureKind::Cached => wgpu_core::AqwTextureKind::Cached,
+        };
         return wgpu_core::aqw_texture_kind(kind, f);
     }
     let _ = kind;

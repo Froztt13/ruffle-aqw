@@ -5,8 +5,6 @@ use ahash::HashMap;
 use bytemuck::Zeroable as _;
 use epaint::{PaintCallbackInfo, Primitive, Vertex, emath::NumExt as _};
 
-use wgpu::util::DeviceExt as _;
-
 // Only implements Send + Sync on wasm32 in order to allow storing wgpu resources on the type map.
 #[cfg(not(all(
     target_arch = "wasm32",
@@ -285,15 +283,34 @@ impl Renderer {
             device.create_shader_module(shader)
         };
 
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        // AQW build (Turu): avoid `DeviceExt::create_buffer_init`'s panic when the GPU is out of
+        // memory or lost (`egui_uniform_buffer` invalid on `get_mapped_range_mut`: Sentry
+        // TURU-ANDROID-N). Leave an unmappable buffer unfilled, matching `ruffle_render_wgpu`.
+        let uniform_data = UniformBuffer {
+            screen_size_in_points: [0.0, 0.0],
+            dithering: u32::from(options.dithering),
+            predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
+        };
+        let uniform_bytes = bytemuck::bytes_of(&uniform_data);
+        let unpadded_size = uniform_bytes.len() as wgpu::BufferAddress;
+        let align_mask = wgpu::COPY_BUFFER_ALIGNMENT - 1;
+        let padded_size =
+            ((unpadded_size + align_mask) & !align_mask).max(wgpu::COPY_BUFFER_ALIGNMENT);
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("egui_uniform_buffer"),
-            contents: bytemuck::cast_slice(&[UniformBuffer {
-                screen_size_in_points: [0.0, 0.0],
-                dithering: u32::from(options.dithering),
-                predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
-            }]),
+            size: padded_size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
         });
+        if let Ok(mut range) = uniform_buffer.get_mapped_range_mut(..) {
+            range
+                .slice(..uniform_bytes.len())
+                .copy_from_slice(uniform_bytes);
+            drop(range);
+            uniform_buffer.unmap();
+        } else {
+            log::warn!("egui-wgpu: failed to map egui_uniform_buffer (GPU OOM or lost)");
+        }
 
         let uniform_bind_group_layout = {
             profiling::scope!("create_bind_group_layout");
@@ -1328,5 +1345,28 @@ mod aqw_tests {
         let _ = renderer.update_buffers(&device, &queue, &mut encoder, &small, &screen);
         assert!(!renderer.meshes_skipped);
         queue.submit([encoder.finish()]);
+    }
+
+    /// A destroyed/lost GPU device leaves `egui_uniform_buffer` invalid and unmappable:
+    /// `Renderer::new` must not panic on `get_mapped_range_mut` (Sentry TURU-ANDROID-N).
+    #[test]
+    fn renderer_new_survives_a_lost_device() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = now(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let Ok((device, _queue)) = now(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        device.on_uncaptured_error(std::sync::Arc::new(|_| {}));
+        device.destroy();
+        let _renderer = Renderer::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            RendererOptions::default(),
+        );
     }
 }

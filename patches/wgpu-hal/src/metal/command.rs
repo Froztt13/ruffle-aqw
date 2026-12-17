@@ -476,6 +476,12 @@ impl super::CommandState {
 impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
+    // Turu: Metal tracks resource hazards automatically (`transition_buffers` and
+    // `transition_textures` are no-ops) and `begin_render_pass` resets per-pass state, so
+    // Pre-Pass barrier buffers are skipped and consecutive render passes share one CB.
+    const HAS_TRANSITION_BARRIERS: bool = false;
+    const CAN_SHARE_RENDER_PASS_COMMAND_BUFFER: bool = true;
+
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
         let queue = &self.queue_shared.raw;
         let retain_references = self.shared.settings.retain_command_buffer_references;

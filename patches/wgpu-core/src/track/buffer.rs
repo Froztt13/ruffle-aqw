@@ -340,6 +340,16 @@ impl BufferTracker {
         self.metadata.owned_resources()
     }
 
+    /// Turu: inspect pending transitions without draining or allocating HAL barriers.
+    pub fn pending_transitions(&self) -> &[PendingTransition<BufferUses>] {
+        &self.temp
+    }
+
+    /// Turu: discard pending transitions when the backend emits no barriers for them.
+    pub fn clear_transitions(&mut self) {
+        self.temp.clear();
+    }
+
     /// Drains all currently pending transitions.
     pub fn drain_transitions<'a, 'b: 'a>(
         &'b mut self,

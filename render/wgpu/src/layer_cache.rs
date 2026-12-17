@@ -32,11 +32,12 @@
 
 use crate::surface::commands::{AtlasPage, LayerRect};
 use crate::{Texture, as_texture};
+use fnv::{FnvHashMap, FnvHashSet};
 use ruffle_render::commands::{Command, CommandList};
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,13 +162,15 @@ struct Entry {
 
 #[derive(Default, Debug)]
 pub struct LayerCache {
-    entries: HashMap<u64, Entry>,
+    entries: FnvHashMap<u64, Entry>,
     /// The keys looked up in the previous picture and in this one (a miss is kept only when
     /// its key was seen in the previous picture: see the module).
-    seen_last: HashSet<u64>,
-    seen_now: HashSet<u64>,
+    seen_last: FnvHashSet<u64>,
+    seen_now: FnvHashSet<u64>,
     /// When each page (by address) was made and the slot area packed into it, for compaction.
-    page_made: HashMap<usize, (Instant, u64)>,
+    page_made: FnvHashMap<usize, (Instant, u64)>,
+    /// Turu (R6): scratch map reused by `end_picture` so it doesn't allocate per picture.
+    scratch_pages: FnvHashMap<usize, (usize, u64, u64)>,
     /// Pictures so far (for check sampling), checks sampled in this picture, and the hits of
     /// this and the previous picture (the sampling rate aims at `CHECKS_PER_PICTURE`).
     picture: u64,
@@ -176,7 +179,7 @@ pub struct LayerCache {
     hits_last_picture: u64,
     /// Check mode: comparisons waiting for the GPU, and the keys already reported.
     checks: Vec<PendingCheck>,
-    reported: HashSet<u64>,
+    reported: FnvHashSet<u64>,
 }
 
 /// Where a cached layer was rendered.
@@ -189,14 +192,14 @@ pub struct Cached {
 impl LayerCache {
     /// Looks a layer up (`width`, `height`: its slot size, which a hit must have too); also
     /// notes its key as seen in this picture.
-    pub fn lookup(&mut self, key: u64, width: u32, height: u32) -> Option<Cached> {
+    pub fn lookup(&mut self, key: u64, width: u32, height: u32, now: Instant) -> Option<Cached> {
         self.seen_now.insert(key);
         let entry = self.entries.get_mut(&key)?;
         if entry.width != width || entry.height != height {
             return None;
         }
         self.hits_this_picture += 1;
-        entry.last_used = Instant::now();
+        entry.last_used = now;
         Some(Cached {
             page: entry.page.clone(),
             x: entry.x,
@@ -328,8 +331,8 @@ impl LayerCache {
         y: u32,
         width: u32,
         height: u32,
+        now: Instant,
     ) {
-        let now = Instant::now();
         self.page_made
             .entry(Arc::as_ptr(&page) as usize)
             .or_insert((now, 0))
@@ -356,13 +359,16 @@ impl LayerCache {
         if check_enabled() {
             self.run_checks();
         }
-        self.seen_last = std::mem::take(&mut self.seen_now);
+        // Turu (R6): swap + clear reuses both hash sets' allocations across pictures.
+        std::mem::swap(&mut self.seen_last, &mut self.seen_now);
+        self.seen_now.clear();
         let now = Instant::now();
         self.entries
             .retain(|_, entry| now.duration_since(entry.last_used) <= KEEP);
 
         // Per page: entries, their live slot area, and the page's bytes.
-        let mut pages: HashMap<usize, (usize, u64, u64)> = HashMap::new();
+        let mut pages = std::mem::take(&mut self.scratch_pages);
+        pages.clear();
         for entry in self.entries.values() {
             let page = pages.entry(Arc::as_ptr(&entry.page) as usize).or_insert((
                 0,
@@ -375,7 +381,7 @@ impl LayerCache {
         // Compaction: an old page most of whose slots are dead (against what was packed into
         // it, not its whole area: packing leaves gaps) loses its live ones too; they render
         // again into a fresh page together, and this one goes back to the pool.
-        let sparse: HashSet<usize> = pages
+        let sparse: FnvHashSet<usize> = pages
             .iter()
             .filter(|(page, (_, live, _))| {
                 let (made, packed) = self.page_made.get(page).copied().unwrap_or((now, 0));
@@ -428,6 +434,7 @@ impl LayerCache {
         }
         self.page_made
             .retain(|page, _| pages.get(page).is_some_and(|(count, _, _)| *count > 0));
+        self.scratch_pages = pages;
     }
 
     pub fn clear(&mut self) {
@@ -435,6 +442,7 @@ impl LayerCache {
         self.page_made.clear();
         self.seen_last.clear();
         self.seen_now.clear();
+        self.scratch_pages.clear();
     }
 
     /// Check mode: comparisons still waiting for the GPU.
@@ -444,7 +452,7 @@ impl LayerCache {
 
     /// Distinct pages held, their bytes, and the layers in them.
     pub fn stats(&self) -> (usize, u64, usize) {
-        let mut pages: HashMap<usize, u64> = HashMap::new();
+        let mut pages: FnvHashMap<usize, u64> = FnvHashMap::default();
         for entry in self.entries.values() {
             pages
                 .entry(Arc::as_ptr(&entry.page) as usize)

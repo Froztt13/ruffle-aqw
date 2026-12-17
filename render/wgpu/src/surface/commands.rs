@@ -63,6 +63,8 @@ struct Bound<'encoder> {
     /// instance.
     changed: Cell<bool>,
     last_draw: Cell<Option<(u32, i32, u32, u32)>>,
+    /// Turu, a measurement (see `perf_counters::DRAWS_COLOR`): the kind of the draw being made.
+    kind: Cell<usize>,
 }
 
 impl<'encoder> CommandRenderer<'encoder> {
@@ -341,6 +343,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         num_indices: u32,
         instance_index: u32,
     ) {
+        self.bound.kind.set(crate::perf_counters::DRAWS_QUAD);
         self.draw_at(
             render_pass,
             vertices,
@@ -377,7 +380,9 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
         // A measurement: how many draws repeat the one before (same geometry, nothing set in
         // between, the next instance), which could be one instanced draw.
-        let repeats = !self.bound.changed.replace(false)
+        let set_since_last = self.bound.changed.replace(false);
+        let had_last = self.bound.last_draw.get().is_some();
+        let repeats = !set_since_last
             && self.bound.last_draw.get()
                 == Some((
                     first_index,
@@ -394,6 +399,20 @@ impl<'encoder> CommandRenderer<'encoder> {
         crate::perf_counters::inc(crate::perf_counters::DRAWS);
         if repeats {
             crate::perf_counters::inc(crate::perf_counters::DRAWS_REPEAT);
+        }
+        // Turu, a measurement: the draw's kind, and whether only its geometry and transform
+        // differ from the draw before (nothing set in between in this pass).
+        let kind = self.bound.kind.get();
+        crate::perf_counters::inc(kind);
+        if !set_since_last && had_last {
+            crate::perf_counters::inc(crate::perf_counters::DRAWS_SAME_STATE);
+            if kind == crate::perf_counters::DRAWS_COLOR {
+                crate::perf_counters::inc(crate::perf_counters::DRAWS_SAME_STATE_COLOR);
+                crate::perf_counters::add(
+                    crate::perf_counters::SAME_STATE_COLOR_INDICES,
+                    num_indices,
+                );
+            }
         }
         render_pass.draw_indexed(
             first_index..first_index + num_indices,
@@ -482,12 +501,15 @@ impl<'encoder> CommandRenderer<'encoder> {
             match &draw.draw_type {
                 DrawType::Color => {
                     self.prep_color(render_pass);
+                    self.bound.kind.set(crate::perf_counters::DRAWS_COLOR);
                 }
                 DrawType::Gradient { bind_group, .. } => {
                     self.prep_gradient(render_pass, bind_group);
+                    self.bound.kind.set(crate::perf_counters::DRAWS_GRADIENT);
                 }
                 DrawType::Bitmap { binds, .. } => {
                     self.prep_bitmap(render_pass, &binds.bind_group, TrivialBlend::Normal, false);
+                    self.bound.kind.set(crate::perf_counters::DRAWS_BITMAP_FILL);
                 }
             }
 
@@ -650,6 +672,8 @@ pub enum Chunk {
         needs_stencil: bool,
         /// AQW build: where the (bounded) layer goes; `None` = full-size.
         rect: Option<LayerRect>,
+        /// Turu: active slot scissor when drawing into a packed `CacheBatch` page.
+        scissor: Option<LayerRect>,
     },
 }
 
@@ -1030,6 +1054,54 @@ fn layer_rect_and_exact_size(
     ))
 }
 
+/// Turu: bounds an inner blend layer strictly inside `slot` when drawing into a packed
+/// `CacheBatch` page. Returns `None` when the blend draws nothing inside `slot`, and `Some(rect)`
+/// strictly contained within `slot` otherwise.
+fn layer_rect_in_slot(commands: &CommandList, slot: LayerRect) -> Option<LayerRect> {
+    if slot.width == 0 || slot.height == 0 {
+        return None;
+    }
+    if !bounded_layers_enabled() {
+        return Some(slot);
+    }
+    let mut bounds = PixelBounds::empty();
+    if !content_bounds(&commands.commands, &mut bounds) {
+        return Some(slot);
+    }
+    if bounds.x0 > bounds.x1 || bounds.y0 > bounds.y1 {
+        return None;
+    }
+    if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() < 1.0e6)
+    {
+        return Some(slot);
+    }
+    let sx0 = slot.x as f64;
+    let sy0 = slot.y as f64;
+    let sx1 = (slot.x + slot.width) as f64;
+    let sy1 = (slot.y + slot.height) as f64;
+    let x0 = (bounds.x0 - LAYER_PADDING).floor().max(sx0);
+    let y0 = (bounds.y0 - LAYER_PADDING).floor().max(sy0);
+    let x1 = (bounds.x1 + LAYER_PADDING).ceil().min(sx1);
+    let y1 = (bounds.y1 + LAYER_PADDING).ceil().min(sy1);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let round_up = |v: u32| v.div_ceil(LAYER_GRANULARITY) * LAYER_GRANULARITY;
+    let width = round_up((x1 - x0) as u32).min(slot.width);
+    let height = round_up((y1 - y0) as u32).min(slot.height);
+    if (width as u64 * height as u64) * 2 > slot.width as u64 * slot.height as u64 {
+        return Some(slot);
+    }
+    Some(LayerRect {
+        x: (x0 as u32).min(slot.x + slot.width - width),
+        y: (y0 as u32).min(slot.y + slot.height - height),
+        width,
+        height,
+    })
+}
+
 /// AQW build: the shared layer atlas.
 ///
 /// Every blend layer used to be its own offscreen target: a pooled texture, at least one render
@@ -1132,10 +1204,10 @@ struct AtlasLevel {
 
 /// AQW build: moves everything `commands` draws by (dx, dy) pixels.
 fn offset_commands(commands: &mut [Command], dx: i32, dy: i32) {
-    let (dx, dy) = (Twips::from_pixels_i32(dx), Twips::from_pixels_i32(dy));
+    let (dx_twips, dy_twips) = (Twips::from_pixels_i32(dx), Twips::from_pixels_i32(dy));
     let shift = |matrix: &mut Matrix| {
-        matrix.tx += dx;
-        matrix.ty += dy;
+        matrix.tx += dx_twips;
+        matrix.ty += dy_twips;
     };
     for command in commands {
         match command {
@@ -1145,8 +1217,15 @@ fn offset_commands(commands: &mut [Command], dx: i32, dy: i32) {
             Command::DrawRect { matrix, .. }
             | Command::DrawLine { matrix, .. }
             | Command::DrawLineRect { matrix, .. } => shift(matrix),
-            Command::RenderAlphaMask { .. } | Command::Blend(..) => {
-                unreachable!("leaf layers have no blends or alpha masks")
+            // Turu: recurse into nested blends and alpha masks so slot-batched containers
+            // with inner blends shift all child coordinates into the slot.
+            Command::Blend(commands, _) => offset_commands(&mut commands.commands, dx, dy),
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            } => {
+                offset_commands(&mut maskee_commands.commands, dx, dy);
+                offset_commands(&mut mask_commands.commands, dx, dy);
             }
             Command::PushMask
             | Command::ActivateMask
@@ -1158,8 +1237,8 @@ fn offset_commands(commands: &mut [Command], dx: i32, dy: i32) {
 
 /// AQW build: draws each command list into its slot of a new `width` x `height` page (cleared
 /// transparent), like drawing it into its own texture of the slot's size: moved by whole pixels
-/// and clipped to the slot. Only for leaf command lists (see `is_leaf`). Returns the resolved
-/// page. Used for batched cacheAsBitmap filters (see `crate::cache_batch`).
+/// and clipped to the slot. Only for slot-batchable command lists (see `can_batch_in_slot`).
+/// Returns the resolved page. Used for batched cacheAsBitmap filters (see `crate::cache_batch`).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn draw_into_slots<'global>(
     surface: &Surface,
@@ -1232,6 +1311,30 @@ pub(crate) fn is_leaf(commands: &CommandList) -> bool {
             command,
             Command::Blend(..) | Command::RenderAlphaMask { .. } | Command::RenderStage3D { .. }
         )
+    })
+}
+
+/// Turu: whether a command list can be drawn into a `CacheBatch` atlas slot (leaf draws plus
+/// nested blends except `Shader`, `Alpha`, and `Erase`; no `RenderAlphaMask` or `RenderStage3D`).
+pub(crate) fn can_batch_in_slot(commands: &CommandList) -> bool {
+    commands.commands.iter().all(|command| match command {
+        Command::RenderStage3D { .. } | Command::RenderAlphaMask { .. } => false,
+        Command::Blend(sub, mode) => {
+            !matches!(
+                mode,
+                RenderBlendMode::Shader(_)
+                    | RenderBlendMode::Builtin(BlendMode::Alpha | BlendMode::Erase)
+            ) && can_batch_in_slot(sub)
+        }
+        Command::RenderBitmap { .. }
+        | Command::RenderShape { .. }
+        | Command::DrawRect { .. }
+        | Command::DrawLine { .. }
+        | Command::DrawLineRect { .. }
+        | Command::PushMask
+        | Command::ActivateMask
+        | Command::DeactivateMask
+        | Command::PopMask => true,
     })
 }
 
@@ -1425,6 +1528,16 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         self.current.push(DrawCommand::Scissor(rect));
     }
 
+    /// Turu: re-emits the active slot scissor at the start of a fresh chunk so slot clipping is
+    /// preserved across chunk flushes (e.g. `MAX_TEXTURES_PER_CHUNK` or pre-`Chunk::Blend`).
+    fn ensure_scissor(&mut self) {
+        if self.current.is_empty()
+            && let Some(rect) = self.layer_scissor
+        {
+            self.current.push(DrawCommand::Scissor(rect));
+        }
+    }
+
     /// AQW build: finds the blend layers of this command list that can go into the atlas, and
     /// which of them were rendered before and can be composited again (see
     /// `crate::layer_cache`): those get their placement here and their command is taken.
@@ -1465,7 +1578,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     continue;
                 };
                 keys[index] = Some(key);
-                if let Some(cached) = cache.lookup(key, candidate.rect.width, candidate.rect.height)
+                if let Some(cached) =
+                    cache.lookup(key, candidate.rect.width, candidate.rect.height, started)
                 {
                     crate::perf_counters::inc(crate::perf_counters::ATLAS_HIT);
                     let placement = AtlasPlacement {
@@ -1775,16 +1889,20 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             height,
         });
         crate::perf_counters::inc(crate::perf_counters::ATLAS_PAGES);
+        let mut cache = keep.then(|| (self.texture_pool.layer_cache(), std::time::Instant::now()));
         for (index, rect, slot_x, slot_y) in layers {
             // AQW build: a kept page's layers are found again by the next pictures.
-            if keep && let Some(key) = self.atlas.keys[index] {
-                self.texture_pool.layer_cache().insert(
+            if let Some((cache, now)) = cache.as_mut()
+                && let Some(key) = self.atlas.keys[index]
+            {
+                cache.insert(
                     key,
                     page.clone(),
                     slot_x,
                     slot_y,
                     rect.width,
                     rect.height,
+                    *now,
                 );
             }
             self.atlas.placements[index] = Some(AtlasPlacement {
@@ -1924,6 +2042,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil: self.num_masks > 0,
                     rect: Some(rect),
+                    scissor: self.layer_scissor,
                 });
                 self.needs_stencil = self.num_masks > 0;
             }
@@ -1985,6 +2104,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             self.transforms.add(&[transform]),
             vertices.map(|v| self.vertices.add(v)).transpose(),
         ) {
+            self.ensure_scissor();
             self.current.push(command_builder(
                 (transform_range.start as usize / size_of::<Transforms>()) as u32,
                 vertices_range.map(|v| v.start),
@@ -2003,9 +2123,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 ),
             };
             self.emit(chunk);
-            if let Some(rect) = self.layer_scissor {
-                self.current.push(DrawCommand::Scissor(rect));
-            }
+            self.ensure_scissor();
             let transform_range = self
                 .transforms
                 .add(&[transform])
@@ -2062,13 +2180,26 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         // AQW build: size the layer to its content where the blend allows it (see `layer_rect_and_exact_size`).
         // Alpha/Erase change their parent outside their own content, shader blends read the
         // whole parent: those stay full-size.
-        let rect_and_size = match &blend_type {
-            BlendType::Trivial(_) => layer_rect_and_exact_size(&commands, self.width, self.height),
-            BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase) => None,
-            BlendType::Complex(_) => layer_rect_and_exact_size(&commands, self.width, self.height),
-            BlendType::Shader(_) => None,
+        // Turu: when drawing into a packed `CacheBatch` slot (`self.layer_scissor`), bound inner
+        // blends strictly to that slot so they never allocate full-page textures or bleed outside.
+        let rect = if let Some(slot) = self.layer_scissor {
+            let Some(r) = layer_rect_in_slot(&commands, slot) else {
+                return;
+            };
+            Some(r)
+        } else {
+            let rect_and_size = match &blend_type {
+                BlendType::Trivial(_) => {
+                    layer_rect_and_exact_size(&commands, self.width, self.height)
+                }
+                BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase) => None,
+                BlendType::Complex(_) => {
+                    layer_rect_and_exact_size(&commands, self.width, self.height)
+                }
+                BlendType::Shader(_) => None,
+            };
+            rect_and_size.map(|(rect, _)| rect)
         };
-        let rect = rect_and_size.map(|(rect, _)| rect);
         let mut commands = commands;
         let (layer_width, layer_height) = match rect {
             Some(rect) => {
@@ -2206,6 +2337,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.num_masks > 0,
                     rect,
+                    scissor: self.layer_scissor,
                 });
                 self.needs_stencil = self.num_masks > 0;
             }
@@ -2337,22 +2469,26 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn push_mask(&mut self) {
+        self.ensure_scissor();
         self.needs_stencil = true;
         self.num_masks += 1;
         self.current.push(DrawCommand::PushMask);
     }
 
     fn activate_mask(&mut self) {
+        self.ensure_scissor();
         self.needs_stencil = true;
         self.current.push(DrawCommand::ActivateMask);
     }
 
     fn deactivate_mask(&mut self) {
+        self.ensure_scissor();
         self.needs_stencil = true;
         self.current.push(DrawCommand::DeactivateMask);
     }
 
     fn pop_mask(&mut self) {
+        self.ensure_scissor();
         self.needs_stencil = true;
         self.num_masks -= 1;
         self.current.push(DrawCommand::PopMask);
@@ -2435,4 +2571,76 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 fn fast_multiply_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_SLOW_MULTIPLY").is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_cmd(x: f64, y: f64, w: f32, h: f32) -> Command {
+        Command::DrawRect {
+            color: Color::WHITE,
+            matrix: Matrix::translate(Twips::from_pixels(x), Twips::from_pixels(y))
+                * Matrix::scale(w, h),
+        }
+    }
+
+    #[test]
+    fn offset_commands_shifts_nested_blend_sublists() {
+        let mut inner = CommandList::new();
+        inner.commands.push(rect_cmd(10.0, 20.0, 5.0, 6.0));
+        let mut cmds = vec![Command::Blend(
+            inner,
+            RenderBlendMode::Builtin(BlendMode::Overlay),
+        )];
+
+        offset_commands(&mut cmds, 30, 40);
+
+        let Command::Blend(shifted, _) = &cmds[0] else {
+            panic!("expected Blend command");
+        };
+        let Command::DrawRect { matrix, .. } = &shifted.commands[0] else {
+            panic!("expected DrawRect command");
+        };
+        assert_eq!(matrix.tx, Twips::from_pixels(40.0));
+        assert_eq!(matrix.ty, Twips::from_pixels(60.0));
+    }
+
+    #[test]
+    fn layer_rect_in_slot_clamps_to_slot_and_drops_outside_content() {
+        let slot = LayerRect {
+            x: 100,
+            y: 200,
+            width: 128,
+            height: 128,
+        };
+
+        // Empty list draws nothing inside the slot.
+        assert!(layer_rect_in_slot(&CommandList::new(), slot).is_none());
+
+        // Small rect inside slot stays strictly contained within slot.
+        let mut inside = CommandList::new();
+        inside.commands.push(rect_cmd(110.0, 210.0, 10.0, 10.0));
+        let r = layer_rect_in_slot(&inside, slot).expect("inside rect should produce a LayerRect");
+        assert!(r.x >= slot.x);
+        assert!(r.y >= slot.y);
+        assert!(r.x + r.width <= slot.x + slot.width);
+        assert!(r.y + r.height <= slot.y + slot.height);
+        assert!(r.width > 0 && r.height > 0);
+
+        // Rect straddling the top-left edge is clamped strictly inside slot.
+        let mut straddling = CommandList::new();
+        straddling.commands.push(rect_cmd(90.0, 190.0, 30.0, 30.0));
+        let r = layer_rect_in_slot(&straddling, slot)
+            .expect("straddling rect should produce a clamped LayerRect");
+        assert!(r.x >= slot.x);
+        assert!(r.y >= slot.y);
+        assert!(r.x + r.width <= slot.x + slot.width);
+        assert!(r.y + r.height <= slot.y + slot.height);
+
+        // Rect completely outside slot returns None.
+        let mut outside = CommandList::new();
+        outside.commands.push(rect_cmd(500.0, 500.0, 10.0, 10.0));
+        assert!(layer_rect_in_slot(&outside, slot).is_none());
+    }
 }

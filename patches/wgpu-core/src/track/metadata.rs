@@ -213,3 +213,37 @@ fn iterate_bitvec_indices(ownership: &BitVec<usize>) -> impl Iterator<Item = usi
             })
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ResourceMetadata;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn clear_resets_only_owned_slots_and_preserves_size() {
+        let mut meta = ResourceMetadata::<u32>::new();
+        meta.set_size(128);
+        assert!(meta.is_empty());
+
+        // SAFETY: indices 3 and 100 are in bounds (< 128).
+        unsafe {
+            meta.insert(3, 30);
+            meta.insert(100, 1000);
+        }
+        assert!(meta.contains(3));
+        assert!(meta.contains(100));
+        assert_eq!(meta.owned_indices().collect::<Vec<_>>(), [3, 100]);
+
+        meta.clear();
+        assert!(meta.is_empty());
+        assert!(!meta.contains(3));
+        assert!(!meta.contains(100));
+        assert!(meta.owned_indices().next().is_none());
+
+        // Tables keep their size after `clear()`, so inserting in-range indices still works.
+        // SAFETY: index 100 is still in bounds (< 128).
+        let inserted = unsafe { meta.insert(100, 2000) };
+        assert_eq!(*inserted, 2000);
+        assert_eq!(meta.owned_indices().collect::<Vec<_>>(), [100]);
+    }
+}

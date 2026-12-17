@@ -1,10 +1,16 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
+use core::{
+    ffi,
+    mem::ManuallyDrop,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use std::sync::LazyLock;
 
 use glow::HasContext;
 use hashbrown::HashMap;
-use parking_lot::{MappedMutexGuard, Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 /// The amount of time to wait while trying to obtain a lock to the adapter context
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
@@ -178,16 +184,21 @@ struct EglContext {
 }
 
 impl EglContext {
-    fn make_current(&self) {
+    fn try_make_current(&self) -> Result<(), khronos_egl::Error> {
         self.instance
             .make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
-            .unwrap();
+    }
+
+    fn make_current(&self) {
+        self.try_make_current().unwrap();
     }
 
     fn unmake_current(&self) {
-        self.instance
-            .make_current(self.display, None, None, None)
-            .unwrap();
+        // AQW build (Turu): log instead of panicking in Drop/teardown paths (matching
+        // `AdapterContextLock::drop`).
+        if let Err(err) = self.instance.make_current(self.display, None, None, None) {
+            log::error!("Failed to release EGL context: {err:?}");
+        }
     }
 }
 
@@ -197,6 +208,25 @@ impl EglContext {
 pub struct AdapterContext {
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
+    /// AQW build (Turu, GL G5b): the thread holding the context with [`Self::hold`]
+    /// ([`this_thread`]), or 0. While it's set, `glow` stays locked and the context current on
+    /// that thread.
+    held_by: AtomicUsize,
+    /// AQW build (Turu, GL G5b): active [`GlowRef::Held`] borrows on the holding thread.
+    /// If the outer [`AdapterContextHold`] drops while any held lock is still alive, unlocking
+    /// is deferred until the last held lock drops so no `&glow::Context` outlives the mutex lock.
+    held_locks: AtomicUsize,
+    /// AQW build (Turu): set if `Surface::present()` had to unbind a held EGL context after
+    /// `make_current(pbuffer)` failed, so the next `held_here()` re-binds it instead of issuing
+    /// GL calls with no current context.
+    hold_unbound: core::sync::atomic::AtomicBool,
+}
+
+/// AQW build (Turu, GL G5b): a number for the calling thread, never 0, unique among the threads
+/// alive (the address of a thread-local).
+fn this_thread() -> usize {
+    std::thread_local!(static MARK: u8 = const { 0 });
+    MARK.with(|mark| ptr::from_ref(mark) as usize)
 }
 
 unsafe impl Sync for AdapterContext {}
@@ -251,9 +281,15 @@ impl Drop for AdapterContext {
         // NOTE: This is only set to `None` by `Adapter::new_external` which
         // requires the context to be current when anything that may be holding
         // the `Arc<AdapterShared>` is dropped.
-        let _guard = self.egl.as_ref().map(|egl| {
-            egl.make_current();
-            CurrentGuard(egl)
+        let _guard = self.egl.as_ref().and_then(|egl| {
+            // AQW build (Turu): never panic inside Drop if the EGL display/context is already lost.
+            match egl.try_make_current() {
+                Ok(()) => Some(CurrentGuard(egl)),
+                Err(err) => {
+                    log::error!("Failed to make EGL context current on drop: {err:?}");
+                    None
+                }
+            }
         });
         let glow = self.glow.get_mut();
         // SAFETY: Field not used after this.
@@ -269,15 +305,77 @@ struct EglContextLock<'a> {
 /// A guard containing a lock to an [`AdapterContext`], while the GL context is kept current.
 #[expect(missing_debug_implementations)]
 pub struct AdapterContextLock<'a> {
-    glow: MutexGuard<'a, ManuallyDrop<glow::Context>>,
+    glow: GlowRef<'a>,
     egl: Option<EglContextLock<'a>>,
+}
+
+/// AQW build (Turu, GL G5b): the context, locked by this lock, or by this thread's
+/// [`AdapterContextHold`].
+enum GlowRef<'a> {
+    Locked(MutexGuard<'a, ManuallyDrop<glow::Context>>),
+    Held {
+        context: &'a AdapterContext,
+        glow: &'a glow::Context,
+    },
 }
 
 impl<'a> core::ops::Deref for AdapterContextLock<'a> {
     type Target = glow::Context;
 
     fn deref(&self) -> &Self::Target {
-        &self.glow
+        match &self.glow {
+            GlowRef::Locked(guard) => guard,
+            GlowRef::Held { glow, .. } => glow,
+        }
+    }
+}
+
+/// AQW build (Turu, GL G5b): keeps the context locked and current on one thread until dropped
+/// (see [`AdapterContext::hold`]).
+///
+/// `!Send + !Sync`: must be dropped on the thread that acquired the hold.
+#[expect(missing_debug_implementations)]
+pub struct AdapterContextHold<'a> {
+    context: &'a AdapterContext,
+    /// Whether this hold began it (a nested one on the same thread leaves it to the outer).
+    outer: bool,
+    /// Prevents sending or sharing the hold across threads (EGL currency and mutex ownership
+    /// are thread-bound).
+    _not_send_sync: core::marker::PhantomData<*const ()>,
+}
+
+impl AdapterContext {
+    /// Releases the held EGL context and unlocks `self.glow` once both the outer
+    /// [`AdapterContextHold`] and all [`GlowRef::Held`] locks on this thread have dropped.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called once for a hold created by [`Self::hold`], on the holding thread,
+    /// after `held_by` has been cleared to 0 and `held_locks` has reached 0.
+    unsafe fn release_hold(&self) {
+        self.hold_unbound.store(false, Ordering::Release);
+        if let Some(egl) = &self.egl {
+            egl.unmake_current();
+        }
+        // SAFETY: `hold` locked the mutex and leaked its guard; nothing else unlocks it,
+        // `held_by` is 0 so no new `GlowRef::Held` can be created, and `held_locks` is 0 so
+        // no `&glow::Context` borrow from the hold remains alive.
+        unsafe { self.glow.force_unlock() };
+    }
+}
+
+impl Drop for AdapterContextHold<'_> {
+    fn drop(&mut self) {
+        if !self.outer {
+            return;
+        }
+        let context = self.context;
+        context.held_by.store(0, Ordering::Release);
+        if context.held_locks.load(Ordering::Acquire) == 0 {
+            // SAFETY: this hold is `!Send`, so we are on the holding thread, `held_by` is now 0,
+            // and no `GlowRef::Held` borrows remain.
+            unsafe { context.release_hold() };
+        }
     }
 }
 
@@ -286,6 +384,15 @@ impl<'a> Drop for AdapterContextLock<'a> {
         if let Some(egl) = self.egl.take() {
             if let Err(err) = egl.instance.make_current(egl.display, None, None, None) {
                 log::error!("Failed to make EGL context current: {err:?}");
+            }
+        }
+        if let GlowRef::Held { context, .. } = self.glow {
+            let prev = context.held_locks.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 && context.held_by.load(Ordering::Acquire) == 0 {
+                // SAFETY: `AdapterContextLock` is `!Send` (via `MutexGuard` in `GlowRef::Locked`),
+                // so we are on the holding thread, the outer hold already cleared `held_by` to 0,
+                // and this was the last `GlowRef::Held` borrow.
+                unsafe { context.release_hold() };
             }
         }
     }
@@ -303,18 +410,105 @@ impl AdapterContext {
     ///
     /// > **Note:** Calling this function **will** still lock the [`glow::Context`] which adds an
     /// > extra safe-guard against accidental concurrent access to the context.
-    pub unsafe fn get_without_egl_lock(&self) -> MappedMutexGuard<'_, glow::Context> {
+    ///
+    /// AQW build: on a thread holding the context ([`Self::hold`]) this takes no lock, and the
+    /// context is already current there.
+    pub unsafe fn get_without_egl_lock(&self) -> AdapterContextLock<'_> {
+        if let Some(glow) = self.held_here() {
+            return AdapterContextLock { glow, egl: None };
+        }
         let guard = self
             .glow
             .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
             .expect("Could not lock adapter context. This is most-likely a deadlock.");
-        MutexGuard::map(guard, |glow| &mut **glow)
+        AdapterContextLock {
+            glow: GlowRef::Locked(guard),
+            egl: None,
+        }
+    }
+
+    /// AQW build (Turu, GL G5b): the context, if this thread holds it.
+    fn held_here(&self) -> Option<GlowRef<'_>> {
+        if self.held_by.load(Ordering::Acquire) != this_thread() {
+            return None;
+        }
+        if self.hold_unbound.load(Ordering::Acquire) {
+            if let Some(egl) = &self.egl {
+                match egl.try_make_current() {
+                    Ok(()) => self.hold_unbound.store(false, Ordering::Release),
+                    Err(err) => log::error!("Failed to re-bind held EGL context: {err:?}"),
+                }
+            }
+        }
+        self.held_locks.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: this thread holds the mutex through its hold (which leaked the guard), so
+        // no other thread can reach the context until both the hold and all `GlowRef::Held`
+        // locks on this thread have dropped. Every use on this thread is shared (`&`).
+        Some(GlowRef::Held {
+            context: self,
+            glow: unsafe { &**self.glow.data_ptr() },
+        })
+    }
+
+    /// Whether this thread holds the context ([`Self::hold`]).
+    pub fn is_held_here(&self) -> bool {
+        self.held_by.load(Ordering::Acquire) == this_thread()
+    }
+
+    /// AQW build (Turu, GL G5b): locks the context and keeps it current on this thread until
+    /// the returned hold is dropped. Every [`Self::lock`] on this thread meanwhile is free: it
+    /// neither makes the context current nor releases it (releasing may flush). A frame locked
+    /// it ~70 times on a phone; on ANGLE over Vulkan (Xclipse 940) holding gained nothing
+    /// measurable, so it's off unless `current` is in `RUFFLE_GL_LEVERS`.
+    ///
+    /// Other threads that lock the context wait until the hold ends, so the holder must never
+    /// wait on a thread that locks it (wgpu-core's encoder drop thread does): hold only around
+    /// work that doesn't, such as a frame's rendering, and briefly. A hold within a hold on the
+    /// same thread does nothing. Without `current` in `RUFFLE_GL_LEVERS` (the default), or with
+    /// a context this backend didn't make (no EGL), there is no hold: `None`.
+    pub fn hold(&self) -> Option<AdapterContextHold<'_>> {
+        let egl = self.egl.as_ref()?;
+        if !super::aqw::levers().current {
+            return None;
+        }
+        if self.is_held_here() {
+            return Some(AdapterContextHold {
+                context: self,
+                outer: false,
+                _not_send_sync: core::marker::PhantomData,
+            });
+        }
+        let asked = super::aqw::stats_enabled().then(std::time::Instant::now);
+        let guard = self
+            .glow
+            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
+            .expect("Could not lock adapter context. This is most-likely a deadlock.");
+        super::aqw::note_lock(asked.map_or(Duration::ZERO, |asked| asked.elapsed()));
+        super::aqw::note_hold();
+        egl.make_current();
+        // The mutex stays locked until the hold ends (`force_unlock` in its drop).
+        MutexGuard::leak(guard);
+        self.hold_unbound.store(false, Ordering::Release);
+        self.held_by.store(this_thread(), Ordering::Release);
+        Some(AdapterContextHold {
+            context: self,
+            outer: true,
+            _not_send_sync: core::marker::PhantomData,
+        })
     }
 
     /// Obtain a lock to the EGL context and get handle to the [`glow::Context`] that can be used to
     /// do rendering.
     #[track_caller]
     pub fn lock<'a>(&'a self) -> AdapterContextLock<'a> {
+        // AQW build (Turu, GL G5b): inside this thread's hold, the context is locked and
+        // current already.
+        if let Some(glow) = self.held_here() {
+            super::aqw::note_held_lock();
+            return AdapterContextLock { glow, egl: None };
+        }
+        // AQW build: how long the lock waited, timed for `RUFFLE_GL_STATS` only.
+        let asked = super::aqw::stats_enabled().then(std::time::Instant::now);
         let glow = self
             .glow
             // Don't lock forever. If it takes longer than 1 second to get the lock we've got a
@@ -324,7 +518,7 @@ impl AdapterContext {
 
         // AQW build: counted for `RUFFLE_GL_STATS` (each lock makes the context current and
         // releases it again, which flushes it).
-        super::aqw::note_lock();
+        super::aqw::note_lock(asked.map_or(Duration::ZERO, |asked| asked.elapsed()));
         let egl = self.egl.as_ref().map(|egl| {
             egl.make_current();
             EglContextLock {
@@ -333,7 +527,10 @@ impl AdapterContext {
             }
         });
 
-        AdapterContextLock { glow, egl }
+        AdapterContextLock {
+            glow: GlowRef::Locked(glow),
+            egl,
+        }
     }
 }
 
@@ -1036,6 +1233,9 @@ impl crate::Instance for Instance {
                     glow: Mutex::new(gl),
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
+                    held_by: AtomicUsize::new(0),
+                    held_locks: AtomicUsize::new(0),
+                    hold_unbound: core::sync::atomic::AtomicBool::new(false),
                 },
                 self.options.clone(),
             )
@@ -1065,6 +1265,9 @@ impl super::Adapter {
                 AdapterContext {
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
+                    held_by: AtomicUsize::new(0),
+                    held_locks: AtomicUsize::new(0),
+                    hold_unbound: core::sync::atomic::AtomicBool::new(false),
                 },
                 options,
             )
@@ -1172,21 +1375,43 @@ impl Surface {
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
-        self.egl
+        let swap_result = self
+            .egl
             .instance
             .swap_buffers(self.egl.display, sc.surface)
             .map_err(|e| {
                 log::error!("swap_buffers failed: {e}");
                 crate::SurfaceError::Lost
-                // TODO: should we unset the current context here?
-            })?;
-        self.egl
-            .instance
-            .make_current(self.egl.display, None, None, None)
-            .map_err(|e| {
-                log::error!("make_current(null) failed: {e}");
-                crate::SurfaceError::Lost
-            })?;
+            });
+        // AQW build (Turu, GL G5b): inside a hold the context stays current (on its pbuffer).
+        // Always release the swapchain surface even if `swap_buffers` failed: leaving the EGL
+        // context current on this thread causes `EGL_BAD_ACCESS` on the next thread's
+        // `AdapterContext::lock()` (Sentry TURU-ANDROID-7).
+        let held_here = context.is_held_here();
+        let released = if held_here {
+            self.egl.instance.make_current(
+                self.egl.display,
+                self.egl.pbuffer,
+                self.egl.pbuffer,
+                Some(self.egl.raw),
+            )
+        } else {
+            self.egl
+                .instance
+                .make_current(self.egl.display, None, None, None)
+        };
+        if let Err(e) = released {
+            log::error!("make_current(release) failed: {e}");
+            if held_here {
+                context.hold_unbound.store(true, Ordering::Release);
+                let _ = self
+                    .egl
+                    .instance
+                    .make_current(self.egl.display, None, None, None);
+            }
+            return Err(crate::SurfaceError::Lost);
+        }
+        swap_result?;
 
         Ok(())
     }
@@ -1426,10 +1651,10 @@ impl crate::Surface for Surface {
 
     unsafe fn unconfigure(&self, device: &super::Device) {
         if let Some((surface, wl_window)) = unsafe { self.unconfigure_impl(device) } {
-            self.egl
-                .instance
-                .destroy_surface(self.egl.display, surface)
-                .unwrap();
+            // AQW build (Turu): log instead of panicking if the EGL surface/display is already lost.
+            if let Err(err) = self.egl.instance.destroy_surface(self.egl.display, surface) {
+                log::error!("Failed to destroy EGL surface on unconfigure: {err:?}");
+            }
             if let Some(window) = wl_window {
                 wayland_sys::ffi_dispatch!(
                     wayland_sys::egl::wayland_egl_handle(),

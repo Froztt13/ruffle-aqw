@@ -101,10 +101,10 @@ impl super::Queue {
             unsafe { rs.disable(gl, glow::DEPTH_CLAMP) };
         }
 
-        rs.count(Kind::Buffer, 1);
-        unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None) };
-        let mut current_index_buffer = self.current_index_buffer.lock();
-        *current_index_buffer = None;
+        // Turu (R2): skip redundant ELEMENT_ARRAY_BUFFER unbind + mutex lock when already None.
+        if unsafe { rs.bind_element_array_buffer(gl, None) } {
+            *self.current_index_buffer.lock() = None;
+        }
     }
 
     unsafe fn set_attachment(
@@ -1016,9 +1016,10 @@ impl super::Queue {
                 }
             }
             C::SetIndexBuffer(buffer) => {
-                unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer)) };
-                let mut current_index_buffer = self.current_index_buffer.lock();
-                *current_index_buffer = Some(buffer);
+                // Turu (R2): shadow ELEMENT_ARRAY_BUFFER in Replay so redundant binds and locks skip.
+                if unsafe { rs.bind_element_array_buffer(gl, Some(buffer)) } {
+                    *self.current_index_buffer.lock() = Some(buffer);
+                }
             }
             C::BeginQuery(query, target) => {
                 unsafe { gl.begin_query(target, query) };
@@ -1147,7 +1148,7 @@ impl super::Queue {
                 depth_slice,
                 sample_count,
             } => {
-                if unsafe { rs.attach(gl, attachment, view, depth_slice, sample_count) } {
+                if rs.attach(attachment, view, depth_slice, sample_count) {
                     unsafe {
                         self.set_attachment(
                             gl,
@@ -1915,7 +1916,7 @@ impl crate::Queue for super::Queue {
         let gl = &shared.context.lock();
         // AQW build: the replay's calls go through `rs` (see `super::aqw`).
         #[cfg(gles_with_std)]
-        let started = std::time::Instant::now();
+        let started = super::aqw::stats_enabled().then(std::time::Instant::now);
         let mut rs = Replay::new();
         for cmd_buf in command_buffers.iter() {
             rs.note_command_buffer();
@@ -1966,9 +1967,14 @@ impl crate::Queue for super::Queue {
         unsafe { gl.flush() };
 
         #[cfg(gles_with_std)]
-        if super::aqw::stats_enabled() {
+        if let Some(started) = started {
             super::aqw::submitted(&rs.counts, started.elapsed());
         }
+        // AQW build (Turu): GL errors, once a second (`aqw::take_errors`).
+        #[cfg(gles_with_std)]
+        unsafe {
+            super::aqw::check_errors(gl)
+        };
 
         Ok(())
     }

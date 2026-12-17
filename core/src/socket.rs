@@ -83,6 +83,10 @@ pub struct Sockets<'gc> {
     /// Turu: see [`SocketObserver`].
     #[collect(require_static)]
     observer: Option<Box<dyn SocketObserver>>,
+    /// Turu: the socket whose `socketData` the movie is handling, and whether the movie closed it
+    /// meanwhile: the observer hears of that close after the data, never before it.
+    #[collect(require_static)]
+    in_data: Option<(SocketHandle, bool)>,
 
     #[collect(require_static)]
     receiver: Receiver<SocketAction>,
@@ -97,6 +101,7 @@ impl<'gc> Sockets<'gc> {
         Self {
             sockets: SlotMap::with_key(),
             observer: None,
+            in_data: None,
             receiver,
             sender,
         }
@@ -105,6 +110,20 @@ impl<'gc> Sockets<'gc> {
     /// Turu: see [`SocketObserver`].
     pub fn set_observer(&mut self, observer: Option<Box<dyn SocketObserver>>) {
         self.observer = observer;
+    }
+
+    /// Turu: tells the observer `handle` closed, or, while the movie handles that socket's data,
+    /// once the observer has been told of the data ([`SocketAction::Data`]).
+    fn notify_closed(&mut self, handle: SocketHandle) {
+        if let Some((in_data, closed)) = &mut self.in_data
+            && *in_data == handle
+        {
+            *closed = true;
+            return;
+        }
+        if let Some(observer) = &self.observer {
+            observer.closed(observer_id(handle));
+        }
     }
 
     /// Turu: what an AVM2 socket's `flush` sends.
@@ -196,13 +215,19 @@ impl<'gc> Sockets<'gc> {
     }
 
     pub fn close_all(&mut self) {
-        for (_, socket) in self.sockets.drain() {
+        let closed: Vec<_> = self.sockets.drain().collect();
+        for (handle, socket) in closed {
+            // Turu: a close the movie made is a close too: the observer hears of each one.
+            self.notify_closed(handle);
             Self::close_internal(socket);
         }
     }
 
     pub fn close(&mut self, handle: SocketHandle) {
         if let Some(socket) = self.sockets.remove(handle) {
+            // Turu: a close the movie made (`Socket.close`, a `connect` replacing the socket) is
+            // a close too: the observer hears of it, as of the server's.
+            self.notify_closed(handle);
             Self::close_internal(socket);
         }
     }
@@ -333,11 +358,23 @@ impl<'gc> Sockets<'gc> {
                                 0, // NOTE: bytesTotal is not used by socketData event.
                             );
 
+                            // Turu: a close the movie makes while it handles the data is told after
+                            // the data (`notify_closed`).
+                            activation.context.sockets.in_data = Some((handle, false));
                             Avm2::dispatch_event(activation.context, progress_evt, target.into());
-                            if let (Some(data), Some(observer)) =
-                                (observed, &activation.context.sockets.observer)
-                            {
-                                observer.received(observer_id(handle), &data);
+                            let closed = activation
+                                .context
+                                .sockets
+                                .in_data
+                                .take()
+                                .is_some_and(|(_, closed)| closed);
+                            if let Some(observer) = &activation.context.sockets.observer {
+                                if let Some(data) = observed {
+                                    observer.received(observer_id(handle), &data);
+                                }
+                                if closed {
+                                    observer.closed(observer_id(handle));
+                                }
                             }
                         }
                         SocketKind::Avm1(target) => {
@@ -392,11 +429,10 @@ impl<'gc> Sockets<'gc> {
                     }
                 }
                 SocketAction::Close(handle) => {
-                    if let Some(observer) = &context.sockets.observer {
-                        observer.closed(observer_id(handle));
-                    }
                     let target = match context.sockets.sockets.remove(handle) {
                         Some(socket) => {
+                            // Turu: once per socket; one the movie closed was told already.
+                            context.sockets.notify_closed(handle);
                             socket.connected.set(false);
                             socket.target
                         }

@@ -23,7 +23,7 @@ enum AllocationInner {
     Placed {
         inner: gpu_allocator::d3d12::Allocation,
         /// AQW build: which allocator it came from (see `crate::aqw_texture_kind`).
-        kind: u8,
+        kind: crate::AqwTextureKind,
     },
     /// This resource is a committed resource and does not belong to a
     /// suballocated heap. We store an approximate size, so we can manage our counters
@@ -43,7 +43,10 @@ pub(crate) struct Allocation {
 impl Allocation {
     pub fn placed(inner: gpu_allocator::d3d12::Allocation, ty: AllocationType) -> Self {
         Self {
-            inner: AllocationInner::Placed { inner, kind: 0 },
+            inner: AllocationInner::Placed {
+                inner,
+                kind: crate::AqwTextureKind::Default,
+            },
             ty,
         }
     }
@@ -92,7 +95,7 @@ impl Allocator {
         let allocator = gpu_allocator::d3d12::Allocator::new(&allocator_desc).inspect_err(|e| {
             log::error!("Failed to create d3d12 allocator, error: {e}");
         })?;
-        let kind_allocator = |kind: u8| {
+        let kind_allocator = |kind: crate::AqwTextureKind| {
             gpu_allocator::d3d12::Allocator::new(&gpu_allocator::d3d12::AllocatorCreateDesc {
                 device: gpu_allocator::d3d12::ID3D12DeviceVersion::Device(raw.clone()),
                 debug_settings: Default::default(),
@@ -103,7 +106,10 @@ impl Allocator {
             })
             .map(|allocator| Arc::new(Mutex::new(allocator)))
         };
-        let kinds = [kind_allocator(1)?, kind_allocator(2)?];
+        let kinds = [
+            kind_allocator(crate::AqwTextureKind::Transient)?,
+            kind_allocator(crate::AqwTextureKind::Cached)?,
+        ];
 
         Ok(Self {
             inner: Arc::new(Mutex::new(allocator)),
@@ -300,9 +306,9 @@ impl<'a> DeviceAllocationContext<'a> {
         counter.sub(allocation.size() as isize);
 
         if let AllocationInner::Placed { inner, kind } = allocation.inner {
-            let allocator = match kind {
-                0 => &self.mem_allocator.inner,
-                kind => &self.mem_allocator.kinds[kind as usize - 1],
+            let allocator = match kind.pool_index() {
+                None => &self.mem_allocator.inner,
+                Some(index) => &self.mem_allocator.kinds[index],
             };
             match allocator.lock().free(inner) {
                 Ok(_) => (),
@@ -365,9 +371,9 @@ impl<'a> DeviceAllocationContext<'a> {
         let kind = crate::aqw_kind();
         let name = desc.label.unwrap_or(crate::aqw_kind_name(kind));
 
-        let mut allocator = match kind {
-            0 => self.mem_allocator.inner.lock(),
-            kind => self.mem_allocator.kinds[kind as usize - 1].lock(),
+        let mut allocator = match kind.pool_index() {
+            None => self.mem_allocator.inner.lock(),
+            Some(index) => self.mem_allocator.kinds[index].lock(),
         };
 
         let allocation_desc = AllocationCreateDesc {

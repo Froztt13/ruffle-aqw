@@ -92,6 +92,8 @@ mod wgl;
 mod adapter;
 // AQW build: the replay's counts and its shadow of GL state (Turu, docs/GL_RENDERER_PROPOSAL.md).
 mod aqw;
+// AQW build (Turu): the GL errors seen, for the frontend's log.
+pub use aqw::{error_name as aqw_error_name, take_errors as aqw_take_errors};
 mod command;
 mod conv;
 mod device;
@@ -101,7 +103,7 @@ mod queue;
 pub use fence::Fence;
 
 #[cfg(not(any(windows, webgl)))]
-pub use self::egl::{AdapterContext, AdapterContextLock};
+pub use self::egl::{AdapterContext, AdapterContextHold, AdapterContextLock};
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{Instance, Surface};
 
@@ -351,6 +353,8 @@ pub struct Device {
     #[cfg(all(native, feature = "renderdoc"))]
     render_doc: crate::auxil::renderdoc::RenderDoc,
     counters: Arc<wgt::HalCounters>,
+    /// AQW build (Turu, GL G5c): emptied command buffers its encoders share.
+    spare_buffers: Arc<aqw::SpareBuffers>,
 }
 
 impl Drop for Device {
@@ -1135,7 +1139,11 @@ pub struct CommandEncoder {
     cmd_buffer: CommandBuffer,
     state: command::State,
     private_caps: PrivateCapabilities,
+    /// Turu (R1b): device workarounds checked by `can_share_render_pass_command_buffer`.
+    workarounds: Workarounds,
     counters: Arc<wgt::HalCounters>,
+    /// AQW build (Turu, GL G5c): the device's emptied command buffers.
+    spare_buffers: Arc<aqw::SpareBuffers>,
 }
 
 impl fmt::Debug for CommandEncoder {

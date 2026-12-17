@@ -247,23 +247,50 @@ extern crate wgpu_types as wgt;
 #[macro_use]
 extern crate std;
 
+/// AQW build: GPU memory pool classification for textures created inside [`aqw_texture_kind`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AqwTextureKind {
+    /// Everything else (uses the default shared GPU memory allocator).
+    #[default]
+    Default,
+    /// Textures that come and go all the time (Ruffle's pooled layers).
+    Transient,
+    /// Textures that live as long as some object (`cacheAsBitmap` pictures).
+    Cached,
+}
+
+#[cfg(any(dx12, vulkan))]
+impl AqwTextureKind {
+    /// Index into the `[Transient, Cached]` kind-allocator array, or `None` for `Default`.
+    pub(crate) const fn pool_index(self) -> Option<usize> {
+        match self {
+            Self::Default => None,
+            Self::Transient => Some(0),
+            Self::Cached => Some(1),
+        }
+    }
+}
+
 #[cfg(any(dx12, vulkan))]
 std::thread_local! {
-    static AQW_TEXTURE_KIND: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+    static AQW_TEXTURE_KIND: core::cell::Cell<AqwTextureKind> =
+        const { core::cell::Cell::new(AqwTextureKind::Default) };
 }
 
 /// AQW build: textures created inside `f` (on this thread) get GPU memory blocks of their own
-/// for their `kind`: 1 = textures that come and go all the time (Ruffle's pooled layers),
-/// 2 = textures that live as long as some object (cacheAsBitmap pictures), 0 = everything else.
-/// Mixed into the same blocks, the holes short-lived textures left were pinned by long-lived
-/// ones, so few blocks were ever given back (a 4 GB card had 3 GB reserved for 1 GB used after
-/// minutes). Kept apart, freeing the spare pooled textures empties whole blocks.
+/// for their `kind`. Mixed into the same blocks, the holes short-lived textures left were pinned
+/// by long-lived ones, so few blocks were ever given back (a 4 GB card had 3 GB reserved for 1 GB
+/// used after minutes). Kept apart, freeing the spare pooled textures empties whole blocks.
 #[cfg(any(dx12, vulkan))]
-pub fn aqw_texture_kind<R>(kind: u8, f: impl FnOnce() -> R) -> R {
-    let was = AQW_TEXTURE_KIND.with(|k| k.replace(kind.min(2)));
-    let result = f();
-    AQW_TEXTURE_KIND.with(|k| k.set(was));
-    result
+pub fn aqw_texture_kind<R>(kind: AqwTextureKind, f: impl FnOnce() -> R) -> R {
+    struct Reset(AqwTextureKind);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AQW_TEXTURE_KIND.with(|k| k.set(self.0));
+        }
+    }
+    let _reset = Reset(AQW_TEXTURE_KIND.with(|k| k.replace(kind)));
+    f()
 }
 
 /// AQW build (diagnostic): raw command buffers allocated from Vulkan command pools and not
@@ -338,43 +365,43 @@ pub(crate) fn aqw_pool_test() -> AqwPoolTest {
 
 /// The kind of the texture being created on this thread (see `aqw_texture_kind`).
 #[cfg(any(dx12, vulkan))]
-pub(crate) fn aqw_kind() -> u8 {
+pub(crate) fn aqw_kind() -> AqwTextureKind {
     AQW_TEXTURE_KIND.with(|k| k.get())
 }
 
 /// Allocation names of the kinds, for the allocator report.
 #[cfg(any(dx12, vulkan))]
-pub(crate) fn aqw_kind_name(kind: u8) -> &'static str {
+pub(crate) fn aqw_kind_name(kind: AqwTextureKind) -> &'static str {
     match kind {
-        1 => "Transient texture",
-        2 => "Cached texture",
-        _ => "Unlabeled texture",
+        AqwTextureKind::Transient => "Transient texture",
+        AqwTextureKind::Cached => "Cached texture",
+        AqwTextureKind::Default => "Unlabeled texture",
     }
 }
 
-/// Block sizes for a texture kind. Kind 1 (pooled layers): the same as for everything else.
+/// Block sizes for a texture kind. Transient (pooled layers): the same as for everything else.
 /// (Fixed 16 MB blocks for all kinds were tried: textures over 16 MB, such as full-window
 /// layers, then each got a driver allocation of their own, which made creating them about
-/// twice as slow in fights.) Kind 2 (cacheAsBitmap pictures): fixed 32 MB blocks. Those
+/// twice as slow in fights.) Cached (cacheAsBitmap pictures): fixed 32 MB blocks. Those
 /// pictures are remade at new sizes as avatars animate, and with the usual 64 MB blocks every
 /// block kept a few live pictures, so none was ever given back: 185-320 MB in use inside
 /// 570-820 MB reserved. Smaller blocks empty out and are released; a picture over 32 MB (a
 /// 2900x2900 layer) still gets a driver allocation of its own, which is rare.
 /// `RUFFLE_CACHED_BLOCK_MB` overrides the size (0 = the usual blocks), for A/B comparisons.
 #[cfg(any(dx12, vulkan))]
-pub(crate) fn aqw_kind_sizes(base: AllocationSizes, kind: u8) -> AllocationSizes {
+pub(crate) fn aqw_kind_sizes(base: AllocationSizes, kind: AqwTextureKind) -> AllocationSizes {
     const MB: u64 = 1024 * 1024;
     const CACHED_BLOCK_MB: u64 = 32;
-    if kind != 2 {
-        // TEST SWITCH: `RUFFLE_POOLED_BLOCK_MB` gives the pooled layers (kind 1) fixed
+    if kind != AqwTextureKind::Cached {
+        // TEST SWITCH: `RUFFLE_POOLED_BLOCK_MB` gives the pooled layers (Transient) fixed
         // blocks of that many MB instead of the usual growing ones.
-        if kind == 1 {
+        if kind == AqwTextureKind::Transient {
             if let Some(mb) = std::env::var("RUFFLE_POOLED_BLOCK_MB")
                 .ok()
                 .and_then(|mb| mb.parse::<u64>().ok())
                 .filter(|mb| *mb != 0)
             {
-                let block = (mb * MB).clamp(4 * MB, 256 * MB);
+                let block = mb.saturating_mul(MB).clamp(4 * MB, 256 * MB);
                 log::info!(
                     "AQW build: pooled layers use {} MB GPU memory blocks",
                     block / MB
@@ -395,7 +422,7 @@ pub(crate) fn aqw_kind_sizes(base: AllocationSizes, kind: u8) -> AllocationSizes
     if block_mb == 0 {
         return base;
     }
-    let block = (block_mb * MB).clamp(4 * MB, 256 * MB);
+    let block = block_mb.saturating_mul(MB).clamp(4 * MB, 256 * MB);
     log::info!(
         "AQW build: cacheAsBitmap pictures use {} MB GPU memory blocks",
         block / MB
@@ -1628,6 +1655,40 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// AQW build: whether [`Self::merge_command_buffers`] does anything (when it doesn't, the
     /// dynamic wrapper skips it entirely).
     const MERGES_COMMAND_BUFFERS: bool = false;
+
+    /// Turu: whether [`Self::transition_buffers`] or [`Self::transition_textures`] can ever emit
+    /// commands on this backend. When `false`, `wgpu-core` skips collecting HAL barriers and
+    /// opening a Pre-Pass command buffer purely for resource transitions.
+    const HAS_TRANSITION_BARRIERS: bool = true;
+
+    /// Turu: whether consecutive render passes that require no Pre-Pass work (no transition
+    /// barriers, discard fixups, query resets, or indirect draw validation) may share a single
+    /// open command buffer instead of closing and opening one per pass.
+    ///
+    /// Only valid when [`Self::HAS_TRANSITION_BARRIERS`] is `false` and `begin_render_pass`
+    /// resets all per-pass encoder state cleanly.
+    const CAN_SHARE_RENDER_PASS_COMMAND_BUFFER: bool = false;
+
+    /// Turu: dynamic query for whether consecutive render passes on this encoder may share one
+    /// open command buffer. Defaults to [`Self::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER`]; GLES
+    /// overrides this when no writable storage resources exist on the device.
+    fn can_share_render_pass_command_buffer(&self) -> bool {
+        Self::CAN_SHARE_RENDER_PASS_COMMAND_BUFFER
+    }
+
+    /// Turu: whether this encoder emits any commands for the given resource transitions.
+    ///
+    /// Backends that ignore most transitions (such as GLES, which only synchronizes storage
+    /// writes) override this so `wgpu-core` can skip opening an empty Pre-Pass command buffer.
+    fn needs_transition_barriers<B, T>(&self, buffers: B, textures: T) -> bool
+    where
+        B: Iterator<Item = StateTransition<wgt::BufferUses>>,
+        T: Iterator<Item = StateTransition<wgt::TextureUses>>,
+    {
+        let mut buffers = buffers;
+        let mut textures = textures;
+        Self::HAS_TRANSITION_BARRIERS && (buffers.next().is_some() || textures.next().is_some())
+    }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
     where

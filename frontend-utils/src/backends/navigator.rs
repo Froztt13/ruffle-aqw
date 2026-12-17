@@ -495,6 +495,15 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     return;
                 }
                 Ok(stream) => {
+                    // Turu: configure TCP keepalive so background mobile/NAT connections don't
+                    // silently drop idle game sockets and half-open peers are detected in ~60 s
+                    // instead of ~2 hours.
+                    let keepalive = socket2::TcpKeepalive::new()
+                        .with_time(Duration::from_secs(30))
+                        .with_interval(Duration::from_secs(10));
+                    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+                    let keepalive = keepalive.with_retries(3);
+                    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                     let action = SocketAction::Connect(handle, ConnectionState::Connected);
                     if !send_action(&sender, action).await {
                         return;

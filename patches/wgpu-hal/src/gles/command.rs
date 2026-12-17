@@ -271,10 +271,39 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.cmd_buffer.clear();
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
-        Ok(mem::take(&mut self.cmd_buffer))
+        // AQW build (Turu, GL G5c): the next one starts from a kept buffer, if there is one.
+        let next = self.spare_buffers.take();
+        Ok(mem::replace(&mut self.cmd_buffer, next))
     }
-    unsafe fn reset_all<I>(&mut self, _command_buffers: I) {
-        //TODO: could re-use the allocations in all these command buffers
+    unsafe fn reset_all<I>(&mut self, command_buffers: I)
+    where
+        I: Iterator<Item = super::CommandBuffer>,
+    {
+        // AQW build (Turu, GL G5c): the allocations are kept for the next ones.
+        self.spare_buffers.give_back(command_buffers);
+    }
+
+    // Turu (R1b): consecutive render passes can share one GL command buffer when the `share_cb`
+    // lever is active, the i915 sRGB shader-clear workaround is inactive, and no writable
+    // storage buffer or texture exists on this device that could require a `glMemoryBarrier`.
+    fn can_share_render_pass_command_buffer(&self) -> bool {
+        gles_can_share_render_pass_cb(
+            super::aqw::levers().share_cb,
+            self.private_caps,
+            self.workarounds,
+            self.spare_buffers.has_storage_resources(),
+        )
+    }
+
+    // Turu: GLES only emits barriers when `MEMORY_BARRIERS` is supported and a resource
+    // transitions out of a writable storage usage. Keep this in sync with `transition_buffers`
+    // and `transition_textures` below so `wgpu-core` skips opening empty Pre-Pass buffers.
+    fn needs_transition_barriers<B, T>(&self, buffers: B, textures: T) -> bool
+    where
+        B: Iterator<Item = crate::StateTransition<wgt::BufferUses>>,
+        T: Iterator<Item = crate::StateTransition<wgt::TextureUses>>,
+    {
+        gles_needs_transition_barriers(self.private_caps, buffers, textures)
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -724,7 +753,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .push(C::UnsetVertexAttribute(vat.location));
         }
         self.state.vertex_attributes.clear();
-        self.state.primitive = super::PrimitiveState::default();
+        // Turu (R1b): `C::ResetFramebuffer` does not reset `CULL_FACE`, `front_face`,
+        // `DEPTH_CLAMP`, or `polygon_mode` in OpenGL, so `self.state.primitive` must keep
+        // tracking the last `PrimitiveState` emitted into `self.cmd_buffer` (initialized to
+        // `PrimitiveState::default()` in `begin_encoding`, matching `Queue::reset_state`) so a
+        // subsequent pass in the same command buffer emits `C::SetPrimitive` whenever its
+        // primitive state differs from the previous pass's.
+        for (_, vb) in &mut self.state.vertex_buffers {
+            *vb = None;
+        }
+        self.state.current_immediates_data.fill(0);
 
         if let Some(query) = self.state.end_of_pass_timestamp.take() {
             self.cmd_buffer.commands.push(C::TimestampQuery(query));
@@ -1341,5 +1379,297 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _intersection_group_data: crate::PipelineGroupData<super::Buffer>,
     ) {
         unimplemented!()
+    }
+}
+
+fn gles_can_share_render_pass_cb(
+    lever_enabled: bool,
+    private_caps: super::PrivateCapabilities,
+    workarounds: super::Workarounds,
+    has_storage_resources: bool,
+) -> bool {
+    lever_enabled
+        && !workarounds.contains(super::Workarounds::MESA_I915_SRGB_SHADER_CLEAR)
+        && (!private_caps.contains(super::PrivateCapabilities::MEMORY_BARRIERS)
+            || !has_storage_resources)
+}
+
+fn gles_needs_transition_barriers<B, T>(
+    private_caps: super::PrivateCapabilities,
+    mut buffers: B,
+    mut textures: T,
+) -> bool
+where
+    B: Iterator<Item = crate::StateTransition<wgt::BufferUses>>,
+    T: Iterator<Item = crate::StateTransition<wgt::TextureUses>>,
+{
+    if !private_caps.contains(super::PrivateCapabilities::MEMORY_BARRIERS) {
+        return false;
+    }
+    if buffers.any(|usage| usage.from.contains(wgt::BufferUses::STORAGE_READ_WRITE)) {
+        return true;
+    }
+    textures.any(|usage| {
+        usage
+            .from
+            .intersects(wgt::TextureUses::STORAGE_READ_WRITE | wgt::TextureUses::STORAGE_WRITE_ONLY)
+            && !usage.to.is_empty()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gles_can_share_render_pass_cb, gles_needs_transition_barriers};
+    use crate::{
+        gles::{PrivateCapabilities, Workarounds},
+        StateTransition,
+    };
+
+    #[test]
+    fn can_share_render_pass_cb_gates_on_lever_workaround_and_storage_resources() {
+        // Lever off disables sharing unconditionally.
+        assert!(!gles_can_share_render_pass_cb(
+            false,
+            PrivateCapabilities::empty(),
+            Workarounds::empty(),
+            false,
+        ));
+
+        // i915 sRGB shader-clear workaround mutates raw GL state during ClearColorF.
+        assert!(!gles_can_share_render_pass_cb(
+            true,
+            PrivateCapabilities::empty(),
+            Workarounds::MESA_I915_SRGB_SHADER_CLEAR,
+            false,
+        ));
+
+        // With MEMORY_BARRIERS, sharing is allowed only when no writable storage resources exist.
+        assert!(gles_can_share_render_pass_cb(
+            true,
+            PrivateCapabilities::MEMORY_BARRIERS,
+            Workarounds::empty(),
+            false,
+        ));
+        assert!(!gles_can_share_render_pass_cb(
+            true,
+            PrivateCapabilities::MEMORY_BARRIERS,
+            Workarounds::empty(),
+            true,
+        ));
+
+        // Without MEMORY_BARRIERS, GLES never emits barriers even if storage resources exist.
+        assert!(gles_can_share_render_pass_cb(
+            true,
+            PrivateCapabilities::empty(),
+            Workarounds::empty(),
+            true,
+        ));
+    }
+
+    #[cfg(not(webgl))]
+    #[test]
+    fn consecutive_render_passes_in_one_command_buffer_preserve_and_reset_state() {
+        use alloc::{boxed::Box, sync::Arc};
+        use arrayvec::ArrayVec;
+
+        use super::super::Command as C;
+        use crate::CommandEncoder as _;
+
+        let counters = Arc::new(wgt::HalCounters::default());
+        counters.command_encoders.add(1);
+        let mut encoder = super::super::CommandEncoder {
+            cmd_buffer: Default::default(),
+            state: super::State::default(),
+            private_caps: PrivateCapabilities::empty(),
+            workarounds: Workarounds::empty(),
+            counters,
+            spare_buffers: Arc::new(super::super::aqw::SpareBuffers::default()),
+        };
+
+        let view = super::super::TextureView {
+            inner: super::super::TextureInner::DefaultRenderbuffer,
+            aspects: crate::FormatAspects::COLOR,
+            mip_levels: 0..1,
+            array_layers: 0..1,
+            format: wgt::TextureFormat::Rgba8Unorm,
+        };
+        let color_attachment = Some(crate::ColorAttachment {
+            target: crate::Attachment {
+                view: &view,
+                usage: wgt::TextureUses::COLOR_TARGET,
+            },
+            depth_slice: None,
+            resolve_target: None,
+            ops: crate::AttachmentOps::LOAD | crate::AttachmentOps::STORE,
+            clear_value: wgt::Color::TRANSPARENT,
+        });
+        let pass_desc = |label| crate::RenderPassDescriptor::<
+            super::super::QuerySet,
+            super::super::TextureView,
+        > {
+            label,
+            extent: wgt::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            sample_count: 1,
+            color_attachments: core::slice::from_ref(&color_attachment),
+            depth_stencil_attachment: None,
+            multiview_mask: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        };
+        let make_pipeline = |cull_mode, mask| super::super::RenderPipeline {
+            inner: Arc::new(super::super::PipelineInner {
+                program: glow::NativeProgram(core::num::NonZeroU32::new(1).unwrap()),
+                sampler_map: [None; super::super::MAX_TEXTURE_SLOTS],
+                first_instance_location: None,
+                immediates_descs: ArrayVec::new(),
+                clip_distance_count: 0,
+            }),
+            primitive: wgt::PrimitiveState {
+                cull_mode,
+                ..wgt::PrimitiveState::default()
+            },
+            vertex_buffers: Box::new([]),
+            vertex_attributes: Box::new([]),
+            color_targets: Box::new([super::super::ColorTargetDesc { mask, blend: None }]),
+            depth: None,
+            depth_bias: wgt::DepthBiasState::default(),
+            stencil: None,
+            alpha_to_coverage_enabled: false,
+        };
+
+        let pipeline1 = make_pipeline(Some(wgt::Face::Back), wgt::ColorWrites::empty());
+        let pipeline2 = make_pipeline(None, wgt::ColorWrites::ALL);
+
+        let cmd_buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+
+            encoder
+                .begin_render_pass(&pass_desc(Some("pass1")))
+                .unwrap();
+            encoder.set_render_pipeline(&pipeline1);
+            encoder.end_render_pass();
+
+            encoder.begin_render_pass(&pass_desc(None)).unwrap();
+            encoder.set_render_pipeline(&pipeline2);
+            encoder.end_render_pass();
+
+            encoder.end_encoding().unwrap()
+        };
+
+        let push_debug_groups = cmd_buf
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, C::PushDebugGroup(_)))
+            .count();
+        let pop_debug_groups = cmd_buf
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, C::PopDebugGroup))
+            .count();
+        assert_eq!(push_debug_groups, 1);
+        assert_eq!(pop_debug_groups, 1);
+
+        let reset_fbos = cmd_buf
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, C::ResetFramebuffer { .. }))
+            .count();
+        assert_eq!(reset_fbos, 2);
+
+        let primitives: alloc::vec::Vec<_> = cmd_buf
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                C::SetPrimitive(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(primitives.len(), 2);
+        assert_ne!(primitives[0].cull_face, 0);
+        assert_eq!(primitives[1].cull_face, 0);
+
+        let color_targets: alloc::vec::Vec<_> = cmd_buf
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                C::SetColorTarget { desc, .. } => Some(desc.mask),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            color_targets,
+            [wgt::ColorWrites::empty(), wgt::ColorWrites::ALL]
+        );
+    }
+
+    #[test]
+    fn skips_barriers_without_memory_barriers_cap() {
+        let bufs = [StateTransition {
+            from: wgt::BufferUses::STORAGE_READ_WRITE,
+            to: wgt::BufferUses::VERTEX,
+        }];
+        let texs = [StateTransition {
+            from: wgt::TextureUses::STORAGE_READ_WRITE,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(!gles_needs_transition_barriers(
+            PrivateCapabilities::empty(),
+            bufs.into_iter(),
+            texs.into_iter(),
+        ));
+    }
+
+    #[test]
+    fn skips_non_storage_transitions() {
+        let bufs = [StateTransition {
+            from: wgt::BufferUses::COPY_DST,
+            to: wgt::BufferUses::VERTEX | wgt::BufferUses::UNIFORM,
+        }];
+        let texs = [StateTransition {
+            from: wgt::TextureUses::COLOR_TARGET,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(!gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            bufs.into_iter(),
+            texs.into_iter(),
+        ));
+    }
+
+    #[test]
+    fn requires_barriers_for_writable_storage_transitions() {
+        let buf_rw = [StateTransition {
+            from: wgt::BufferUses::STORAGE_READ_WRITE,
+            to: wgt::BufferUses::VERTEX,
+        }];
+        assert!(gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            buf_rw.into_iter(),
+            core::iter::empty(),
+        ));
+
+        let tex_wo = [StateTransition {
+            from: wgt::TextureUses::STORAGE_WRITE_ONLY,
+            to: wgt::TextureUses::RESOURCE,
+        }];
+        assert!(gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            core::iter::empty(),
+            tex_wo.into_iter(),
+        ));
+
+        let tex_empty_to = [StateTransition {
+            from: wgt::TextureUses::STORAGE_WRITE_ONLY,
+            to: wgt::TextureUses::empty(),
+        }];
+        assert!(!gles_needs_transition_barriers(
+            PrivateCapabilities::MEMORY_BARRIERS,
+            core::iter::empty(),
+            tex_empty_to.into_iter(),
+        ));
     }
 }

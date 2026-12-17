@@ -73,6 +73,11 @@ pub struct AudioMixer {
 
     /// The last two windows of output samples.
     output_memory: Arc<RwLock<CircBuf>>,
+
+    /// Turu: while the audio output stream is paused in the background, newly started event sounds
+    /// use wall-clock [`SilentStream`]s instead of decoders so they complete on schedule without
+    /// piling up or burning CPU, while already-playing looping sounds stay paused for return.
+    silent: bool,
 }
 
 /// An audio stream.
@@ -137,6 +142,54 @@ impl<D: Decoder> dasp::signal::Signal for DecoderStream<D> {
     #[inline]
     fn is_exhausted(&self) -> bool {
         self.is_exhausted
+    }
+}
+
+/// Turu: a wall-clock silent stream for event sounds started while the output stream is paused in
+/// the background (same duration math as `NullAudioBackend`), avoiding decoder/resampler churn and
+/// letting `AudioManager` fire `soundComplete` on schedule when reaped in [`AudioMixer::reap_exhausted_sounds`].
+struct SilentStream {
+    started: web_time::Instant,
+    in_ms: f64,
+    loop_ms: f64,
+    length_ms: f64,
+}
+
+impl SilentStream {
+    fn elapsed_ms(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+impl Stream for SilentStream {
+    #[inline]
+    fn source_position(&self) -> u32 {
+        let elapsed = self.elapsed_ms();
+        let pos_ms = if self.loop_ms > 0.0 {
+            self.in_ms + elapsed % self.loop_ms
+        } else {
+            self.in_ms
+        };
+        (pos_ms * 44.1).max(0.0) as u32
+    }
+
+    #[inline]
+    fn source_sample_rate(&self) -> u16 {
+        44100
+    }
+}
+
+impl dasp::signal::Signal for SilentStream {
+    type Frame = [i16; 2];
+
+    #[inline]
+    fn next(&mut self) -> [i16; 2] {
+        [0, 0]
+    }
+
+    #[inline]
+    fn is_exhausted(&self) -> bool {
+        self.elapsed_ms() >= self.length_ms
     }
 }
 
@@ -248,7 +301,28 @@ impl AudioMixer {
             num_output_channels,
             output_sample_rate,
             output_memory: Arc::new(RwLock::new(CircBuf::new())),
+            silent: false,
         }
+    }
+
+    /// Turu: newly started event sounds use wall-clock silent streams instead of decoders.
+    pub fn enter_silent_mode(&mut self) {
+        self.silent = true;
+    }
+
+    /// Turu: newly started event sounds decode normally again.
+    pub fn leave_silent_mode(&mut self) {
+        self.silent = false;
+    }
+
+    /// Turu: removes exhausted sound instances (such as expired background silent sounds) while
+    /// the audio callback is paused, without touching paused looping sounds.
+    pub fn reap_exhausted_sounds(&mut self) {
+        let mut sound_instances = self
+            .sound_instances
+            .lock()
+            .expect("Cannot be called reentrant");
+        sound_instances.retain(|_, sound| sound.active && !sound.stream.is_exhausted());
     }
 
     /// Creates a proxy that may be sent to a different thread.
@@ -583,20 +657,41 @@ impl AudioMixer {
         sound_handle: SoundHandle,
         settings: &swf::SoundInfo,
     ) -> Result<SoundInstanceHandle, DecodeError> {
-        let sound = &self.sounds[sound_handle];
-        let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
-        // Create a stream that decodes and resamples the sound.
-        let stream = if sound.skip_sample_frames == 0
-            && settings.in_sample.is_none()
-            && settings.out_sample.is_none()
-            && settings.num_loops <= 1
-            && settings.envelope.is_none()
-        {
-            // For simple event sounds, use a standard decoder stream.
-            self.make_stream_from_simple_event_sound(&sound.format, data)?
+        let stream: Box<dyn Stream> = if self.silent {
+            let to_ms = |n: u32| f64::from(n) * 1000.0 / 44100.0;
+            let in_ms = settings.in_sample.map_or(0.0, to_ms);
+            let end_ms = settings.out_sample.map_or_else(
+                || {
+                    self.get_sound_duration(sound_handle)
+                        .unwrap_or_default()
+                        .as_millis()
+                },
+                to_ms,
+            );
+            let loop_ms = (end_ms - in_ms).max(0.0);
+            let length_ms = loop_ms * f64::from(settings.num_loops.max(1));
+            Box::new(SilentStream {
+                started: web_time::Instant::now(),
+                in_ms,
+                loop_ms,
+                length_ms,
+            })
         } else {
-            // For event sounds with envelopes/other properties, wrap it in `EventSoundStream`.
-            self.make_stream_from_event_sound(sound, settings, data)?
+            let sound = &self.sounds[sound_handle];
+            let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
+            // Create a stream that decodes and resamples the sound.
+            if sound.skip_sample_frames == 0
+                && settings.in_sample.is_none()
+                && settings.out_sample.is_none()
+                && settings.num_loops <= 1
+                && settings.envelope.is_none()
+            {
+                // For simple event sounds, use a standard decoder stream.
+                self.make_stream_from_simple_event_sound(&sound.format, data)?
+            } else {
+                // For event sounds with envelopes/other properties, wrap it in `EventSoundStream`.
+                self.make_stream_from_event_sound(sound, settings, data)?
+            }
         };
 
         // Add sound instance to active list.
@@ -604,6 +699,9 @@ impl AudioMixer {
             .sound_instances
             .lock()
             .expect("Cannot be called reentrant");
+        if self.silent {
+            sound_instances.retain(|_, sound| sound.active && !sound.stream.is_exhausted());
+        }
         let handle = sound_instances.insert(SoundInstance::new_sound(sound_handle, stream));
         Ok(handle)
     }
@@ -652,11 +750,14 @@ impl AudioMixer {
             .sound_instances
             .lock()
             .expect("Cannot be called reentrant");
-        sound_instances.get(instance).map(|instance| {
+        sound_instances.get(instance).and_then(|instance| {
+            if !instance.active || instance.stream.is_exhausted() {
+                return None;
+            }
             // Get the current sample position from the underlying audio source.
             let num_sample_frames: f64 = instance.stream.source_position().into();
             let sample_rate: f64 = instance.stream.source_sample_rate().into();
-            num_sample_frames * 1000.0 / sample_rate
+            Some(num_sample_frames * 1000.0 / sample_rate)
         })
     }
 

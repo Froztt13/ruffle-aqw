@@ -2936,6 +2936,8 @@ impl super::Adapter {
             raw: raw_device,
             family_index,
             aqw_timeline: Default::default(),
+            aqw_trim_supported: self.instance.instance_api_version >= vk::API_VERSION_1_1
+                && self.phd_capabilities.properties.api_version >= vk::API_VERSION_1_1,
             queue_index,
             raw_queue,
             drop_guard,
@@ -2992,7 +2994,7 @@ impl super::Adapter {
                 buffer_device_address,
                 allocation_sizes: allocation_sizes.into(),
             })?;
-        let kind_allocator = |kind: u8| {
+        let kind_allocator = |kind: crate::AqwTextureKind| {
             gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
                 instance: self.instance.raw.clone(),
                 device: shared.raw.clone(),
@@ -3003,7 +3005,10 @@ impl super::Adapter {
             })
             .map(Mutex::new)
         };
-        let kind_allocators = [kind_allocator(1)?, kind_allocator(2)?];
+        let kind_allocators = [
+            kind_allocator(crate::AqwTextureKind::Transient)?,
+            kind_allocator(crate::AqwTextureKind::Cached)?,
+        ];
 
         let desc_allocator = super::descriptor::DescriptorAllocator::new(
             if let Some(di) = self.phd_capabilities.descriptor_indexing {

@@ -3,9 +3,18 @@
 
 use crate::{Gc, GcWeak, collect::Trace, types::GcPtr};
 
+/// Whether a traced GC edge keeps its target alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeKind {
+    /// A strong `Gc` reference that keeps the target alive.
+    Strong,
+    /// A `GcWeak` reference that does not keep the target alive.
+    Weak,
+}
+
 /// Receives the edges of a value, as erased value pointers (`Gc::as_ptr`).
 pub trait RawEdgeVisitor {
-    fn visit_edge(&mut self, value_ptr: *const (), weak: bool);
+    fn visit_edge(&mut self, value_ptr: *const (), kind: EdgeKind);
 }
 
 /// A `Trace` implementation that reports every traced pointer to a [`RawEdgeVisitor`].
@@ -14,11 +23,11 @@ pub struct RawEdgeTracer<'a>(pub &'a mut dyn RawEdgeVisitor);
 
 impl<'gc> Trace<'gc> for RawEdgeTracer<'_> {
     fn trace_gc(&mut self, gc: Gc<'gc, ()>) {
-        self.0.visit_edge(Gc::as_ptr(gc), false);
+        self.0.visit_edge(Gc::as_ptr(gc), EdgeKind::Strong);
     }
 
     fn trace_gc_weak(&mut self, gc: GcWeak<'gc, ()>) {
-        self.0.visit_edge(gc.as_ptr(), true);
+        self.0.visit_edge(gc.as_ptr(), EdgeKind::Weak);
     }
 }
 

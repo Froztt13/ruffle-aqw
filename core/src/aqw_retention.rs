@@ -4,14 +4,14 @@
 
 use crate::avm2::object::aqw_inspect::describe;
 use gc_arena::Collect;
-use gc_arena::inspect::{RawEdgeTracer, RawEdgeVisitor, visit_edges};
+use gc_arena::inspect::{EdgeKind, RawEdgeTracer, RawEdgeVisitor, visit_edges};
 use std::collections::{HashMap, VecDeque};
 
 struct StrongEdges<'a>(&'a mut Vec<*const ()>);
 
 impl RawEdgeVisitor for StrongEdges<'_> {
-    fn visit_edge(&mut self, value_ptr: *const (), weak: bool) {
-        if !weak {
+    fn visit_edge(&mut self, value_ptr: *const (), kind: EdgeKind) {
+        if kind == EdgeKind::Strong {
             self.0.push(value_ptr);
         }
     }

@@ -23,7 +23,7 @@ use tracing::instrument;
 use wgpu_profiler::Scope;
 
 pub use crate::surface::commands::LayerRef;
-pub(crate) use crate::surface::commands::{LayerRect, draw_into_slots, is_leaf};
+pub(crate) use crate::surface::commands::{LayerRect, can_batch_in_slot, draw_into_slots};
 
 use self::commands::ChunkBlendMode;
 
@@ -246,7 +246,14 @@ pub(crate) struct ChunkSink<'a> {
     num_masks: u32,
     mask_state: MaskState,
     /// A complex blend waiting for the next chunk, which may be merged into its pass.
-    pending_blend: Option<(PoolOrArcTexture, ComplexBlend, bool, Option<LayerRect>)>,
+    /// Turu: includes the optional `CacheBatch` slot scissor.
+    pending_blend: Option<(
+        PoolOrArcTexture,
+        ComplexBlend,
+        bool,
+        Option<LayerRect>,
+        Option<LayerRect>,
+    )>,
     /// The bind groups (this target's blend buffer, an atlas page) of the blends read from
     /// pages so far (`DrawCommand::BlendAtlas`): a handful of pages for hundreds of blends.
     page_binds: Vec<(Arc<AtlasPage>, wgpu::BindGroup)>,
@@ -270,7 +277,7 @@ impl ChunkSink<'_> {
                 transforms,
                 vertices,
             } => {
-                if let Some((texture, blend_mode, blend_needs_stencil, rect)) =
+                if let Some((texture, blend_mode, blend_needs_stencil, rect, scissor)) =
                     self.pending_blend.take()
                 {
                     // (A chunk that starts with a blend from a page needs its backdrop copied
@@ -291,6 +298,7 @@ impl ChunkSink<'_> {
                             blend_mode,
                             blend_needs_stencil,
                             rect,
+                            scissor,
                             Some(chunk),
                             descriptors,
                             dynamic_transforms,
@@ -304,6 +312,7 @@ impl ChunkSink<'_> {
                         blend_mode,
                         blend_needs_stencil,
                         rect,
+                        scissor,
                         None,
                         descriptors,
                         dynamic_transforms,
@@ -328,6 +337,7 @@ impl ChunkSink<'_> {
                 blend_mode,
                 needs_stencil,
                 rect,
+                scissor,
             } => {
                 self.flush(descriptors, dynamic_transforms, draw_encoder, texture_pool);
                 match blend_mode {
@@ -345,7 +355,8 @@ impl ChunkSink<'_> {
                         // An Alpha or Erase with no Layer above it should be ignored
                     }
                     ChunkBlendMode::Complex(blend_mode) => {
-                        self.pending_blend = Some((texture, blend_mode, needs_stencil, rect));
+                        self.pending_blend =
+                            Some((texture, blend_mode, needs_stencil, rect, scissor));
                     }
                 }
             }
@@ -360,12 +371,14 @@ impl ChunkSink<'_> {
         draw_encoder: &mut Scope<'_, wgpu::CommandEncoder>,
         texture_pool: &mut TexturePool,
     ) {
-        if let Some((texture, blend_mode, needs_stencil, rect)) = self.pending_blend.take() {
+        if let Some((texture, blend_mode, needs_stencil, rect, scissor)) = self.pending_blend.take()
+        {
             self.complex_blend(
                 texture,
                 blend_mode,
                 needs_stencil,
                 rect,
+                scissor,
                 None,
                 descriptors,
                 dynamic_transforms,
@@ -528,6 +541,7 @@ impl ChunkSink<'_> {
         blend_mode: ComplexBlend,
         needs_stencil: bool,
         rect: Option<LayerRect>,
+        scissor: Option<LayerRect>,
         merged_draw: Option<Vec<DrawCommand>>,
         descriptors: &Descriptors,
         dynamic_transforms: &DynamicTransforms,
@@ -650,6 +664,10 @@ impl ChunkSink<'_> {
                 1.0,
             );
         }
+        // Turu: clip complex blends inside a packed `CacheBatch` slot to the slot bounds.
+        if let Some(s) = scissor {
+            render_pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+        }
         render_pass.draw_indexed(0..6, 0, 0..1);
         if rect.is_some() {
             render_pass.set_viewport(
@@ -660,6 +678,9 @@ impl ChunkSink<'_> {
                 0.0,
                 1.0,
             );
+        }
+        if scissor.is_some() {
+            render_pass.set_scissor_rect(0, 0, target.width(), target.height());
         }
 
         if let Some(chunk) = &merged_draw {

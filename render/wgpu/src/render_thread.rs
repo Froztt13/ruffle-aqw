@@ -70,7 +70,8 @@ const RENDER_STACK: usize = 8 << 20;
 pub fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = std::env::var_os("RUFFLE_RENDER_THREAD").is_some();
+        // Turu: `0` is off (Android turns it on by default; `--env RUFFLE_RENDER_THREAD=0`).
+        let enabled = std::env::var_os("RUFFLE_RENDER_THREAD").is_some_and(|v| v != "0");
         if enabled {
             tracing::info!(
                 target: "ruffle_aqw_perf",
@@ -482,6 +483,25 @@ pub fn picture_micros<T: RenderTarget + 'static>(renderer: &dyn RenderBackend) -
         .downcast_ref::<ThreadedBackend<T>>()
         .filter(|threaded| !threaded.sync_only)
         .map(|threaded| threaded.picture_micros())
+}
+
+/// Turu: runs `f` on `renderer`'s render thread and returns its result, or `None` if `renderer`
+/// is not recording on a separate render thread (e.g. for reading the render thread's OS tid).
+pub fn on_render_thread<T: RenderTarget + 'static, R: Send + 'static>(
+    renderer: &dyn RenderBackend,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
+    let renderer: &dyn Any = renderer;
+    let threaded = renderer
+        .downcast_ref::<ThreadedBackend<T>>()
+        .filter(|threaded| !threaded.sync_only)?;
+    let out = Arc::new(Mutex::new(None));
+    let slot = out.clone();
+    let thread = threaded.thread();
+    thread.wait_for(thread.run(Box::new(move || {
+        *lock(&slot) = Some(f());
+    })));
+    lock(&out).take()
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {

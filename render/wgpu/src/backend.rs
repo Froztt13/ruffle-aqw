@@ -90,9 +90,11 @@ pub fn create_wgpu_instance(
 #[cfg(not(windows))]
 pub fn adapter_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
     unsafe {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            // Turu: OpenGL too (GL G3: `GL_NVX_gpu_memory_info`, `GL_ATI_meminfo`).
+            // Turu (R5): check Vulkan first on both Linux and Android (`VK_EXT_memory_budget`),
+            // then fall back to OpenGL / GLES (GL G3: `GL_NVX_gpu_memory_info`, `GL_ATI_meminfo`;
+            // OpenGL ES has no extension for this so it returns `None`).
             return adapter
                 .as_hal::<wgpu::hal::api::Vulkan>()
                 .and_then(|adapter| adapter.memory_budget())
@@ -101,14 +103,6 @@ pub fn adapter_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
                         .as_hal::<wgpu::hal::api::Gles>()
                         .and_then(|adapter| adapter.memory_budget())
                 });
-        }
-        // Turu: OpenGL ES has no extension for this, so on a phone this is None for now (an
-        // open question of docs/GL_RENDERER_PROPOSAL.md in Turu, G3).
-        #[cfg(target_os = "android")]
-        {
-            return adapter
-                .as_hal::<wgpu::hal::api::Gles>()
-                .and_then(|adapter| adapter.memory_budget());
         }
         #[cfg(target_os = "macos")]
         {
@@ -418,7 +412,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 .into());
         }
 
-        // AQW build: on DirectX 12, build the render pipelines in the background now.
+        // AQW build: on DirectX 12 (Turu: and OpenGL), build the render pipelines in the
+        // background now.
         descriptors.warm_up(target.format());
 
         crate::surface::set_stage_edge_mode(StageQuality::Low);
@@ -540,7 +535,24 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.cab_recycler.clear();
         self.texture_pool.clear_idle();
         self.offscreen_texture_pool.clear_idle();
-        crate::release_gpu_memory(&self.descriptors);
+        if crate::device_lost().is_some() {
+            return;
+        }
+        // AQW build (Turu): when evicted shapes are queued in `mesh_arena`/`uniform_arena`,
+        // submit any pending uploads/draws and wait for the GPU to finish so empty arena chunks
+        // are released right away (including on hidden tabs that never call `submit_frame`:
+        // TURU-DESKTOP-6). Skip the extra submit/poll when nothing is pending.
+        if self.mesh_arena.has_pending() || self.uniform_arena.has_pending() {
+            let _ = self.active_frame.submit_direct(&self.descriptors);
+            crate::release_gpu_memory(&self.descriptors);
+            let released =
+                self.mesh_arena.release_all_pending() + self.uniform_arena.release_all_pending();
+            if released > 0 {
+                crate::release_gpu_memory(&self.descriptors);
+            }
+        } else {
+            crate::release_gpu_memory(&self.descriptors);
+        }
     }
 
     /// AQW build: creates a texture; if the GPU is out of memory (2 GB laptop cards in crowded
@@ -563,6 +575,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             return Some(texture);
         }
         drop(texture);
+        if !crate::gpu_oom::should_make_room() {
+            crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::Bitmap);
+            return None;
+        }
         self.cab_recycler.clear();
         tracing::warn!(
             target: "ruffle_aqw_perf",
@@ -581,12 +597,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         if !crate::aqw_out_of_memory(scope) {
             return Some(texture);
         }
-        tracing::warn!(
-            target: "ruffle_aqw_perf",
-            "GPU still out of memory for a {}x{} bitmap; not creating it",
-            desc.size.width,
-            desc.size.height
-        );
+        crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::Bitmap);
         None
     }
 
@@ -625,7 +636,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             })();
             match result {
                 Ok(slices) => return Some(slices),
-                Err(_) if attempt == 0 => {
+                Err(_) if attempt == 0 && crate::gpu_oom::should_make_room() => {
                     tracing::warn!(
                         target: "ruffle_aqw_perf",
                         "GPU out of memory for shape buffers; freeing idle textures and retrying"
@@ -634,13 +645,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     self.offscreen_texture_pool.clear_idle();
                     crate::release_gpu_memory(&self.descriptors);
                 }
-                Err(_) => {}
+                Err(_) => break,
             }
         }
-        tracing::warn!(
-            target: "ruffle_aqw_perf",
-            "GPU still out of memory for shape buffers; shape not drawn"
-        );
+        crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeBuffers);
         None
     }
 
@@ -842,27 +850,19 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         // small texture plus its uniforms. If the GPU is out of memory, free idle pooled
         // textures, let the GPU release them, and try once more (see
         // `create_texture_making_room`). If it still fails, the shape draws nothing.
-        let mut gradients = None;
-        for attempt in 0..2 {
-            if let Some(made) = self.shared_gradients(&lyon_mesh.gradients) {
-                gradients = Some(made);
-                break;
-            }
-            if attempt == 0 {
-                tracing::warn!(
-                    target: "ruffle_aqw_perf",
-                    "GPU out of memory for shape gradients; freeing idle textures and retrying"
-                );
-                self.texture_pool.clear_idle();
-                self.offscreen_texture_pool.clear_idle();
-                crate::release_gpu_memory(&self.descriptors);
-            }
-        }
-        let Some(gradients) = gradients else {
+        let mut gradients = self.shared_gradients(&lyon_mesh.gradients);
+        if gradients.is_none() && crate::gpu_oom::should_make_room() {
             tracing::warn!(
                 target: "ruffle_aqw_perf",
-                "GPU still out of memory for shape gradients; shape not drawn"
+                "GPU out of memory for shape gradients; freeing idle textures and retrying"
             );
+            self.texture_pool.clear_idle();
+            self.offscreen_texture_pool.clear_idle();
+            crate::release_gpu_memory(&self.descriptors);
+            gradients = self.shared_gradients(&lyon_mesh.gradients);
+        }
+        let Some(gradients) = gradients else {
+            crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeGradients);
             return Mesh {
                 draws: Vec::new(),
                 bounds,
@@ -2090,7 +2090,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         });
         let texture = match recycled {
             Some(texture) => texture,
-            None => crate::texture_kind(crate::CACHED_TEXTURES, || {
+            None => crate::texture_kind(crate::TextureKind::Cached, || {
                 self.create_texture_making_room(&wgpu::TextureDescriptor {
                     label: texture_label.as_deref(),
                     size: extent,
@@ -2260,7 +2260,7 @@ pub(crate) fn empty_texture_apart(
 ) -> Option<BitmapHandle> {
     // (As `create_empty_texture` and `create_texture_making_room`.)
     let texture_label = create_debug_label!("Bitmap");
-    let texture = crate::texture_kind(crate::CACHED_TEXTURES, || {
+    let texture = crate::texture_kind(crate::TextureKind::Cached, || {
         let scope = descriptors
             .device
             .push_error_scope(wgpu::ErrorFilter::OutOfMemory);

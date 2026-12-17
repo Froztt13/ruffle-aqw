@@ -468,15 +468,24 @@ fn drop_finished_encoders(encoders: Vec<EncoderInFlight>) {
     });
     let count = encoders.len();
     let encoders = match sender {
-        Some(sender) => match sender.lock().map(|s| {
+        Some(sender) => {
+            let guard = sender.lock().expect("encoder drop sender lock poisoned");
             crate::aqw_stats::ENCODERS_QUEUED
-                .fetch_add(count, core::sync::atomic::Ordering::Relaxed);
-            s.send(encoders)
-        }) {
-            Ok(Ok(())) => return,
-            Ok(Err(mpsc::SendError(encoders))) => encoders,
-            Err(_) => return,
-        },
+                .fetch_add(count, core::sync::atomic::Ordering::Release);
+            match guard.send(encoders) {
+                Ok(()) => return,
+                Err(mpsc::SendError(encoders)) => {
+                    // The background thread exited; drop inline and keep the counter balanced so
+                    // `flush_encoder_drops` doesn't stall for its full timeout.
+                    drop(guard);
+                    profiling::scope!("drop command buffer trackers");
+                    drop(encoders);
+                    crate::aqw_stats::ENCODERS_DROPPED
+                        .fetch_add(count, core::sync::atomic::Ordering::Release);
+                    return;
+                }
+            }
+        }
         None => encoders,
     };
     profiling::scope!("drop command buffer trackers");

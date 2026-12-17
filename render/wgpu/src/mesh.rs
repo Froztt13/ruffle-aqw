@@ -125,44 +125,30 @@ impl PendingDraw {
     ) -> Option<Self> {
         let index_format = index_format(draw.vertices.len());
         let vertices = match &draw.draw_type {
-            TessDrawType::Color => {
-                let vertices: Vec<_> = draw
-                    .vertices
-                    .into_iter()
-                    .map(PosColorVertex::from)
-                    .collect();
-                vertex_buffer
-                    .add_strided(&vertices)
-                    .expect("Mesh vertex buffer was too large!")
-            }
-            TessDrawType::Gradient { matrix, .. } => {
-                let vertices: Vec<_> = draw
-                    .vertices
-                    .into_iter()
-                    .map(|v| PosUvVertex::from_tessellator(v, matrix))
-                    .collect();
-                vertex_buffer
-                    .add_strided(&vertices)
-                    .expect("Mesh vertex buffer was too large!")
-            }
-            TessDrawType::Bitmap(bitmap) => {
-                let vertices: Vec<_> = draw
-                    .vertices
-                    .into_iter()
-                    .map(|v| PosUvVertex::from_tessellator(v, &bitmap.matrix))
-                    .collect();
-                vertex_buffer
-                    .add_strided(&vertices)
-                    .expect("Mesh vertex buffer was too large!")
-            }
+            TessDrawType::Color => vertex_buffer
+                .add_strided_iter(draw.vertices.into_iter().map(PosColorVertex::from))
+                .expect("Mesh vertex buffer was too large!"),
+            TessDrawType::Gradient { matrix, .. } => vertex_buffer
+                .add_strided_iter(
+                    draw.vertices
+                        .into_iter()
+                        .map(|v| PosUvVertex::from_tessellator(v, matrix)),
+                )
+                .expect("Mesh vertex buffer was too large!"),
+            TessDrawType::Bitmap(bitmap) => vertex_buffer
+                .add_strided_iter(
+                    draw.vertices
+                        .into_iter()
+                        .map(|v| PosUvVertex::from_tessellator(v, &bitmap.matrix)),
+                )
+                .expect("Mesh vertex buffer was too large!"),
         };
 
         // Each draw's indices start at a multiple of their own size, so a draw can be bound
         // with its offset (see `CommandRenderer::render_shape`).
         let indices = match index_format {
             wgpu::IndexFormat::Uint16 => {
-                let short: Vec<u16> = draw.indices.iter().map(|&i| i as u16).collect();
-                index_buffer.add_strided(&short)
+                index_buffer.add_strided_iter(draw.indices.iter().map(|&i| i as u16))
             }
             wgpu::IndexFormat::Uint32 => index_buffer.add_strided(&draw.indices),
         }

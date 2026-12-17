@@ -259,9 +259,17 @@ pub fn aqw_flush_encoder_drops() {
     device::flush_encoder_drops();
 }
 
+/// Turu (R3): trims every live device's free command encoder pool down to `keep` encoders,
+/// releasing excess Vulkan `VkCommandPool`s / D3D12 `ID3D12CommandAllocator`s back to the OS.
+pub fn aqw_trim_command_encoders(keep: usize) {
+    command::trim_command_allocators(keep);
+}
+
+pub use hal::AqwTextureKind;
+
 /// AQW build: textures created inside `f` get GPU memory blocks of their own for their
 /// `kind` (see `wgpu_hal::aqw_texture_kind`).
-pub fn aqw_texture_kind<R>(kind: u8, f: impl FnOnce() -> R) -> R {
+pub fn aqw_texture_kind<R>(kind: AqwTextureKind, f: impl FnOnce() -> R) -> R {
     #[cfg(any(dx12, vulkan))]
     {
         hal::aqw_texture_kind(kind, f)
