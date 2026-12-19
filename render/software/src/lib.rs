@@ -112,7 +112,7 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
                 height: u32::from(h),
                 scale_factor: viewport_dimensions.scale_factor,
             },
-            quality: StageQuality::Low,
+            quality: StageQuality::High,
             settings,
             ctx: RenderContext::new_with(w, h, settings),
             resources: Resources::new(),
@@ -686,5 +686,128 @@ mod tests {
         assert_eq!(pixel(7, 7), &[0, 0, 0, 255]);
         // Inside mask: green
         assert_eq!(pixel(3, 3), &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn one_twip_scaled_down_stroke_clamps_to_crisp_one_pixel_outline() {
+        use ruffle_render::bitmap::{BitmapSize, BitmapSource};
+        use ruffle_render::shape_utils::{DrawCommand, DrawPath};
+
+        struct EmptyBitmapSource;
+        impl BitmapSource for EmptyBitmapSource {
+            fn bitmap_size(&self, _id: u16) -> Option<BitmapSize> {
+                None
+            }
+            fn bitmap_handle(
+                &self,
+                _id: u16,
+                _renderer: &mut dyn RenderBackend,
+            ) -> Option<BitmapHandle> {
+                None
+            }
+        }
+
+        let dims = ViewportDimensions {
+            width: 16,
+            height: 16,
+            scale_factor: 1.0,
+        };
+        let mut backend = SoftwareRenderBackend::new(RecordingTarget::default(), dims);
+
+        // Flash exports hairline outlines as 1-twip (0.05 px) strokes with normal scaling.
+        let line_style = swf::LineStyle::new()
+            .with_width(Twips::new(1))
+            .with_color(Color::BLACK);
+        let shape = DistilledShape {
+            paths: vec![DrawPath::Stroke {
+                style: &line_style,
+                is_closed: false,
+                commands: vec![
+                    // Scaled by 0.25x -> y = 8.5 (exact center of pixel row 8).
+                    DrawCommand::MoveTo(swf::Point::from_pixels(8.0, 34.0)),
+                    DrawCommand::LineTo(swf::Point::from_pixels(56.0, 34.0)),
+                ],
+            }],
+            shape_bounds: swf::Rectangle::ZERO,
+            edge_bounds: swf::Rectangle::ZERO,
+            id: 1,
+        };
+        let handle = backend.register_shape(shape, &EmptyBitmapSource);
+
+        // Scale down to 0.25x (matching AQW icons like btnRest at 0.238x).
+        let mut cmds = CommandList::new();
+        cmds.render_shape(
+            handle,
+            Transform {
+                matrix: Matrix::scale(0.25, 0.25),
+                ..Default::default()
+            },
+        );
+        backend.submit_frame(Color::WHITE, cmds, Vec::new());
+
+        let (_, _, ref bytes) = backend.target().uploads[0];
+        let luma = |x: usize, y: usize| bytes[(y * 16 + x) * 4];
+        // Without Flash's 1.0 px minimum clamp, a 0.05 * 0.25 = 0.0125 px stroke would leave
+        // the white background nearly untouched (> 250). With clamping, row y=8 is crisp black.
+        assert_eq!(luma(8, 8), 0, "expected crisp 1.0px black hairline on row 8");
+        assert_eq!(luma(8, 7), 255);
+        assert_eq!(luma(8, 9), 255);
+        assert_eq!(luma(8, 2), 255);
+    }
+
+    #[test]
+    fn fractional_blur_matches_flash_kernel_and_skips_unit_blur() {
+        let dims = ViewportDimensions {
+            width: 5,
+            height: 1,
+            scale_factor: 1.0,
+        };
+        let mut backend = SoftwareRenderBackend::new(RecordingTarget::default(), dims);
+        // Single white impulse pixel at x=2 in a 5x1 pixmap.
+        let src = backend
+            .register_bitmap(Bitmap::new(
+                5,
+                1,
+                ruffle_render::bitmap::BitmapFormat::Rgba,
+                vec![
+                    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ))
+            .unwrap();
+        let dst = backend
+            .create_empty_texture(NonZeroU32::new(5).unwrap(), NonZeroU32::new(1).unwrap())
+            .unwrap();
+
+        // blur_x = 1.0 must be a no-op in Flash.
+        let unit_blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(1.0),
+            blur_y: swf::Fixed16::from_f32(1.0),
+            flags: swf::BlurFilterFlags::from_passes(1),
+        });
+        let sync1 = backend
+            .apply_filter(src.clone(), (0, 0), (5, 1), dst.clone(), (0, 0), unit_blur)
+            .unwrap();
+        let mut out1 = Vec::new();
+        backend
+            .resolve_sync_handle(sync1, Box::new(|buf, _| out1.extend_from_slice(buf)))
+            .unwrap();
+        let alphas1: Vec<u8> = out1.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(alphas1, vec![0, 0, 255, 0, 0]);
+
+        // blur_x = 2.0 produces exact Flash fractional kernel [0.25, 0.5, 0.25] -> [0, 64, 128, 64, 0].
+        let blur2 = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(2.0),
+            blur_y: swf::Fixed16::from_f32(1.0),
+            flags: swf::BlurFilterFlags::from_passes(1),
+        });
+        let sync2 = backend
+            .apply_filter(src, (0, 0), (5, 1), dst, (0, 0), blur2)
+            .unwrap();
+        let mut out2 = Vec::new();
+        backend
+            .resolve_sync_handle(sync2, Box::new(|buf, _| out2.extend_from_slice(buf)))
+            .unwrap();
+        let alphas2: Vec<u8> = out2.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(alphas2, vec![0, 64, 128, 64, 0]);
     }
 }

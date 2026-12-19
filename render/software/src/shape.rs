@@ -34,7 +34,8 @@ pub enum SoftwareDraw {
     Stroke {
         path: BezPath,
         width_px: f64,
-        cap: Cap,
+        start_cap: Cap,
+        end_cap: Cap,
         join: Join,
         miter_limit: f64,
         scale_x: bool,
@@ -203,11 +204,13 @@ pub fn compile_shape(
                     continue;
                 };
                 let path = commands_to_bezpath(commands, *is_closed);
-                let cap = match style.start_cap() {
+                let convert_cap = |c: LineCapStyle| match c {
                     LineCapStyle::Round => Cap::Round,
                     LineCapStyle::Square => Cap::Square,
                     LineCapStyle::None => Cap::Butt,
                 };
+                let start_cap = convert_cap(style.start_cap());
+                let end_cap = convert_cap(style.end_cap());
                 let (join, miter_limit) = match style.join_style() {
                     LineJoinStyle::Round => (Join::Round, 4.0),
                     LineJoinStyle::Bevel => (Join::Bevel, 4.0),
@@ -216,7 +219,8 @@ pub fn compile_shape(
                 draws.push(SoftwareDraw::Stroke {
                     path,
                     width_px: style.width().to_pixels(),
-                    cap,
+                    start_cap,
+                    end_cap,
                     join,
                     miter_limit,
                     scale_x: style.allow_scale_x(),
@@ -333,7 +337,17 @@ fn commands_to_bezpath(commands: &[DrawCommand], is_closed: bool) -> BezPath {
     path
 }
 
-/// Computes the effective screen-space stroke width for Flash's `LineScaleMode` flags.
+/// Minimum rendered stroke thickness in screen pixels, matching Flash Player's hairline rule
+/// (Flash exports hairline strokes with `width = 0` or `width = 1 twip = 0.05 px` and clamps
+/// every rendered stroke to at least 1 screen pixel).
+const MIN_SCREEN_STROKE_PX: f64 = 1.0;
+
+/// Computes `(effective_width, in_device_space)` for Flash's `LineScaleMode` flags while
+/// enforcing Flash's 1.0 px minimum screen stroke width.
+///
+/// When `in_device_space` is `true`, the caller must transform the path by the draw matrix
+/// before stroking with `Affine::IDENTITY` so the clamped 1.0 px hairline is never shrunk
+/// below 1 pixel or distorted by non-uniform scaling.
 pub fn compute_stroke_width(
     matrix: &Matrix,
     width_px: f64,
@@ -341,26 +355,43 @@ pub fn compute_stroke_width(
     scale_y: bool,
 ) -> (f64, bool) {
     if width_px <= 0.0 {
-        // Hairline stroke: always 1 screen pixel wide regardless of scale.
-        return (1.0, true);
+        return (MIN_SCREEN_STROKE_PX, true);
     }
+
+    let sx = f64::from(matrix.a).hypot(f64::from(matrix.b));
+    let sy = f64::from(matrix.c).hypot(f64::from(matrix.d));
+
     if scale_x && scale_y {
+        let avg_scale = ((sx * sx + sy * sy) * 0.5).sqrt();
+        let min_scale = sx.min(sy);
+        let screen_width = width_px * avg_scale;
+        if screen_width <= MIN_SCREEN_STROKE_PX || width_px * min_scale < MIN_SCREEN_STROKE_PX {
+            // Hairline / sub-pixel stroke (e.g. Flash 1-twip = 0.05 px outlines): stroke directly
+            // in device space at >= 1.0 px so ink outlines stay crisp instead of vanishing.
+            return (screen_width.max(MIN_SCREEN_STROKE_PX), true);
+        }
         return (width_px, false);
     }
-    let sx = (f64::from(matrix.a).hypot(f64::from(matrix.b))).max(0.0);
-    let sy = (f64::from(matrix.c).hypot(f64::from(matrix.d))).max(0.0);
+
     let scale = match (scale_x, scale_y) {
         (false, false) => 1.0,
         (true, false) => sx,
         (false, true) => sy,
         (true, true) => unreachable!(),
     };
-    ((width_px * scale).max(1.0), true)
+    ((width_px * scale).max(MIN_SCREEN_STROKE_PX), true)
 }
 
-pub fn make_stroke(width: f64, cap: Cap, join: Join, miter_limit: f64) -> Stroke {
+pub fn make_stroke(
+    width: f64,
+    start_cap: Cap,
+    end_cap: Cap,
+    join: Join,
+    miter_limit: f64,
+) -> Stroke {
     Stroke::new(width)
-        .with_caps(cap)
+        .with_start_cap(start_cap)
+        .with_end_cap(end_cap)
         .with_join(join)
         .with_miter_limit(miter_limit)
 }

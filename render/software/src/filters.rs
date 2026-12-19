@@ -55,24 +55,24 @@ pub fn apply_filter_to_new_pixmap(
             apply_color_matrix(&mut region, &f.matrix);
         }
         Filter::BlurFilter(f) => {
-            let rx = (f.blur_x.to_f32() * 0.5).max(0.0).round() as usize;
-            let ry = (f.blur_y.to_f32() * 0.5).max(0.0).round() as usize;
+            let kx = FractionalBoxKernel::from_blur(f.blur_x.to_f32());
+            let ky = FractionalBoxKernel::from_blur(f.blur_y.to_f32());
             let passes = usize::from(f.num_passes().clamp(1, 3));
-            if rx > 0 || ry > 0 {
-                box_blur_rgba(&mut region, w, h, rx, ry, passes);
+            if kx.is_some() || ky.is_some() {
+                box_blur_rgba(&mut region, w, h, kx, ky, passes);
             }
         }
         Filter::GlowFilter(f) => {
-            let rx = (f.blur_x.to_f32() * 0.5).max(0.0).round() as usize;
-            let ry = (f.blur_y.to_f32() * 0.5).max(0.0).round() as usize;
+            let kx = FractionalBoxKernel::from_blur(f.blur_x.to_f32());
+            let ky = FractionalBoxKernel::from_blur(f.blur_y.to_f32());
             let passes = usize::from(f.num_passes().clamp(1, 3));
             apply_shadow_or_glow(
                 &mut region,
                 w,
                 h,
                 f.color,
-                rx,
-                ry,
+                kx,
+                ky,
                 passes,
                 f.strength.to_f32(),
                 0,
@@ -83,8 +83,8 @@ pub fn apply_filter_to_new_pixmap(
             );
         }
         Filter::DropShadowFilter(f) => {
-            let rx = (f.blur_x.to_f32() * 0.5).max(0.0).round() as usize;
-            let ry = (f.blur_y.to_f32() * 0.5).max(0.0).round() as usize;
+            let kx = FractionalBoxKernel::from_blur(f.blur_x.to_f32());
+            let ky = FractionalBoxKernel::from_blur(f.blur_y.to_f32());
             let passes = usize::from(f.num_passes().clamp(1, 3));
             let angle = f.angle.to_f64();
             let dist = f.distance.to_f64();
@@ -95,8 +95,8 @@ pub fn apply_filter_to_new_pixmap(
                 w,
                 h,
                 f.color,
-                rx,
-                ry,
+                kx,
+                ky,
                 passes,
                 f.strength.to_f32(),
                 dx,
@@ -107,8 +107,8 @@ pub fn apply_filter_to_new_pixmap(
             );
         }
         Filter::BevelFilter(f) => {
-            let rx = (f.blur_x.to_f32() * 0.5).max(0.0).round() as usize;
-            let ry = (f.blur_y.to_f32() * 0.5).max(0.0).round() as usize;
+            let kx = FractionalBoxKernel::from_blur(f.blur_x.to_f32());
+            let ky = FractionalBoxKernel::from_blur(f.blur_y.to_f32());
             let passes = usize::from(f.num_passes().clamp(1, 3));
             let angle = f.angle.to_f64();
             let dist = f.distance.to_f64();
@@ -120,8 +120,8 @@ pub fn apply_filter_to_new_pixmap(
                 h,
                 f.highlight_color,
                 f.shadow_color,
-                rx,
-                ry,
+                kx,
+                ky,
                 passes,
                 f.strength.to_f32(),
                 dx,
@@ -180,14 +180,43 @@ fn apply_color_matrix(pixels: &mut [PremulRgba8], m: &[f32; 20]) {
     }
 }
 
+/// Flash-accurate 1D fractional box blur parameters, matching `ruffle_render_wgpu::filters::blur`.
+///
+/// - `blur <= 1.0` is a no-op (`None`).
+/// - Otherwise `radius = (full_size - 1.0) / 2.0`, `core_radius = ceil(radius) - 1`,
+///   and the two boundary taps at `±(core_radius + 1)` receive weight `edge_weight = radius - core_radius`.
+#[derive(Clone, Copy, Debug)]
+struct FractionalBoxKernel {
+    full_size: f32,
+    core_radius: usize,
+    edge_weight: f32,
+}
+
+impl FractionalBoxKernel {
+    fn from_blur(blur: f32) -> Option<Self> {
+        let full_size = blur.clamp(0.0, 255.0);
+        if full_size <= 1.0 {
+            return None;
+        }
+        let radius = (full_size - 1.0) * 0.5;
+        let core_radius = (radius.ceil() as usize).saturating_sub(1);
+        let edge_weight = (radius - core_radius as f32).clamp(0.0, 1.0);
+        Some(Self {
+            full_size,
+            core_radius,
+            edge_weight,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_shadow_or_glow(
     pixels: &mut [PremulRgba8],
     w: usize,
     h: usize,
     color: Color,
-    rx: usize,
-    ry: usize,
+    kx: Option<FractionalBoxKernel>,
+    ky: Option<FractionalBoxKernel>,
     passes: usize,
     strength: f32,
     dx: isize,
@@ -201,17 +230,16 @@ fn apply_shadow_or_glow(
         for x in 0..w {
             let sx = x as isize - dx;
             let sy = y as isize - dy;
-            let a = if sx >= 0 && sx < w as isize && sy >= 0 && sy < h as isize {
+            alpha[y * w + x] = if sx >= 0 && sx < w as isize && sy >= 0 && sy < h as isize {
                 pixels[sy as usize * w + sx as usize].a
             } else {
                 0
             };
-            alpha[y * w + x] = if inner { 255 - a } else { a };
         }
     }
 
-    if rx > 0 || ry > 0 {
-        box_blur_alpha(&mut alpha, w, h, rx, ry, passes);
+    if kx.is_some() || ky.is_some() {
+        box_blur_alpha(&mut alpha, w, h, kx, ky, passes);
     }
 
     let eff_alpha = f32::from(color.a) / 255.0;
@@ -220,29 +248,45 @@ fn apply_shadow_or_glow(
     let cb = f32::from(color.b);
     let strength = strength.max(0.0);
 
+    // Matches `ruffle_render_wgpu/shaders/filter/glow.wgsl`.
     for (px, &blur_a) in pixels.iter_mut().zip(alpha.iter()) {
         let orig = *px;
-        let sa = ((f32::from(blur_a) / 255.0) * strength).clamp(0.0, 1.0) * eff_alpha;
-        let effect_a = if inner {
-            sa * (f32::from(orig.a) / 255.0)
-        } else {
-            sa
-        };
-        let eff_px = premultiply_f32(cr, cg, cb, effect_a * 255.0);
+        let blur = f32::from(blur_a) / 255.0;
+        let orig_a = f32::from(orig.a) / 255.0;
 
-        *px = if knockout || hide_object {
-            if inner {
+        if inner {
+            let sa = ((1.0 - blur) * strength).clamp(0.0, 1.0) * eff_alpha;
+            let eff_px = premultiply_f32(cr, cg, cb, sa * orig_a * 255.0);
+            *px = if knockout || hide_object {
                 eff_px
             } else {
-                // Knockout removes the original silhouette from the outer glow/shadow.
-                let inv_orig = 1.0 - f32::from(orig.a) / 255.0;
-                premultiply_f32(cr, cg, cb, effect_a * inv_orig * 255.0)
-            }
-        } else if inner {
-            src_over(eff_px, orig)
+                // `color * alpha * dest.a + dest * (1 - alpha)`
+                let inv = 1.0 - sa;
+                PremulRgba8 {
+                    r: (f32::from(eff_px.r) + f32::from(orig.r) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    g: (f32::from(eff_px.g) + f32::from(orig.g) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    b: (f32::from(eff_px.b) + f32::from(orig.b) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    a: orig.a,
+                }
+            };
         } else {
-            src_over(orig, eff_px)
-        };
+            let sa = (blur * strength).clamp(0.0, 1.0) * eff_alpha;
+            *px = if knockout {
+                let inv_orig = 1.0 - orig_a;
+                premultiply_f32(cr, cg, cb, sa * inv_orig * 255.0)
+            } else if hide_object {
+                premultiply_f32(cr, cg, cb, sa * 255.0)
+            } else {
+                let eff_px = premultiply_f32(cr, cg, cb, sa * 255.0);
+                src_over(orig, eff_px)
+            };
+        }
     }
 }
 
@@ -253,8 +297,8 @@ fn apply_bevel(
     h: usize,
     highlight: Color,
     shadow: Color,
-    rx: usize,
-    ry: usize,
+    kx: Option<FractionalBoxKernel>,
+    ky: Option<FractionalBoxKernel>,
     passes: usize,
     strength: f32,
     dx: isize,
@@ -262,8 +306,8 @@ fn apply_bevel(
     knockout: bool,
 ) {
     let mut alpha: Vec<u8> = pixels.iter().map(|p| p.a).collect();
-    if rx > 0 || ry > 0 {
-        box_blur_alpha(&mut alpha, w, h, rx, ry, passes);
+    if kx.is_some() || ky.is_some() {
+        box_blur_alpha(&mut alpha, w, h, kx, ky, passes);
     }
 
     let strength = strength.max(0.0);
@@ -322,39 +366,64 @@ fn src_over(src: PremulRgba8, dst: PremulRgba8) -> PremulRgba8 {
     }
 }
 
-/// O(W * H) separable running-sum box blur on premultiplied RGBA8 pixels.
+/// O(W * H) separable running-sum fractional box blur on premultiplied RGBA8 pixels.
 fn box_blur_rgba(
     pixels: &mut [PremulRgba8],
     w: usize,
     h: usize,
-    rx: usize,
-    ry: usize,
+    kx: Option<FractionalBoxKernel>,
+    ky: Option<FractionalBoxKernel>,
     passes: usize,
 ) {
     let mut tmp = vec![PremulRgba8::from_u32(0); w * h];
     for _ in 0..passes {
-        if rx > 0 {
-            let diam = (2 * rx + 1) as u32;
+        if let Some(k) = kx {
+            let m = k.core_radius;
+            let edge_w = k.edge_weight;
+            let inv = 1.0 / k.full_size;
             for y in 0..h {
                 let row = y * w;
                 let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for k in -(rx as isize)..=(rx as isize) {
-                    if k >= 0 && (k as usize) < w {
-                        let p = pixels[row + k as usize];
-                        sr += u32::from(p.r);
-                        sg += u32::from(p.g);
-                        sb += u32::from(p.b);
-                        sa += u32::from(p.a);
-                    }
+                for x0 in 0..=(m.min(w.saturating_sub(1))) {
+                    let p = pixels[row + x0];
+                    sr += u32::from(p.r);
+                    sg += u32::from(p.g);
+                    sb += u32::from(p.b);
+                    sa += u32::from(p.a);
                 }
                 for x in 0..w {
+                    let lo_idx = x as isize - (m as isize + 1);
+                    let hi_idx = x + m + 1;
+                    let (mut er, mut eg, mut eb, mut ea) = (0u32, 0u32, 0u32, 0u32);
+                    if lo_idx >= 0 {
+                        let p = pixels[row + lo_idx as usize];
+                        er += u32::from(p.r);
+                        eg += u32::from(p.g);
+                        eb += u32::from(p.b);
+                        ea += u32::from(p.a);
+                    }
+                    if hi_idx < w {
+                        let p = pixels[row + hi_idx];
+                        er += u32::from(p.r);
+                        eg += u32::from(p.g);
+                        eb += u32::from(p.b);
+                        ea += u32::from(p.a);
+                    }
                     tmp[row + x] = PremulRgba8 {
-                        r: (sr / diam) as u8,
-                        g: (sg / diam) as u8,
-                        b: (sb / diam) as u8,
-                        a: (sa / diam) as u8,
+                        r: ((sr as f32 + er as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        g: ((sg as f32 + eg as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        b: ((sb as f32 + eb as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        a: ((sa as f32 + ea as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
                     };
-                    let out_x = x as isize - rx as isize;
+                    let out_x = x as isize - m as isize;
                     if out_x >= 0 {
                         let p = pixels[row + out_x as usize];
                         sr -= u32::from(p.r);
@@ -362,9 +431,8 @@ fn box_blur_rgba(
                         sb -= u32::from(p.b);
                         sa -= u32::from(p.a);
                     }
-                    let in_x = x + rx + 1;
-                    if in_x < w {
-                        let p = pixels[row + in_x];
+                    if hi_idx < w {
+                        let p = pixels[row + hi_idx];
                         sr += u32::from(p.r);
                         sg += u32::from(p.g);
                         sb += u32::from(p.b);
@@ -374,27 +442,52 @@ fn box_blur_rgba(
             }
             pixels.copy_from_slice(&tmp);
         }
-        if ry > 0 {
-            let diam = (2 * ry + 1) as u32;
+        if let Some(k) = ky {
+            let m = k.core_radius;
+            let edge_w = k.edge_weight;
+            let inv = 1.0 / k.full_size;
             for x in 0..w {
                 let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for k in -(ry as isize)..=(ry as isize) {
-                    if k >= 0 && (k as usize) < h {
-                        let p = pixels[k as usize * w + x];
-                        sr += u32::from(p.r);
-                        sg += u32::from(p.g);
-                        sb += u32::from(p.b);
-                        sa += u32::from(p.a);
-                    }
+                for y0 in 0..=(m.min(h.saturating_sub(1))) {
+                    let p = pixels[y0 * w + x];
+                    sr += u32::from(p.r);
+                    sg += u32::from(p.g);
+                    sb += u32::from(p.b);
+                    sa += u32::from(p.a);
                 }
                 for y in 0..h {
+                    let lo_idx = y as isize - (m as isize + 1);
+                    let hi_idx = y + m + 1;
+                    let (mut er, mut eg, mut eb, mut ea) = (0u32, 0u32, 0u32, 0u32);
+                    if lo_idx >= 0 {
+                        let p = pixels[lo_idx as usize * w + x];
+                        er += u32::from(p.r);
+                        eg += u32::from(p.g);
+                        eb += u32::from(p.b);
+                        ea += u32::from(p.a);
+                    }
+                    if hi_idx < h {
+                        let p = pixels[hi_idx * w + x];
+                        er += u32::from(p.r);
+                        eg += u32::from(p.g);
+                        eb += u32::from(p.b);
+                        ea += u32::from(p.a);
+                    }
                     tmp[y * w + x] = PremulRgba8 {
-                        r: (sr / diam) as u8,
-                        g: (sg / diam) as u8,
-                        b: (sb / diam) as u8,
-                        a: (sa / diam) as u8,
+                        r: ((sr as f32 + er as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        g: ((sg as f32 + eg as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        b: ((sb as f32 + eb as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        a: ((sa as f32 + ea as f32 * edge_w) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
                     };
-                    let out_y = y as isize - ry as isize;
+                    let out_y = y as isize - m as isize;
                     if out_y >= 0 {
                         let p = pixels[out_y as usize * w + x];
                         sr -= u32::from(p.r);
@@ -402,9 +495,8 @@ fn box_blur_rgba(
                         sb -= u32::from(p.b);
                         sa -= u32::from(p.a);
                     }
-                    let in_y = y + ry + 1;
-                    if in_y < h {
-                        let p = pixels[in_y * w + x];
+                    if hi_idx < h {
+                        let p = pixels[hi_idx * w + x];
                         sr += u32::from(p.r);
                         sg += u32::from(p.g);
                         sb += u32::from(p.b);
@@ -417,59 +509,79 @@ fn box_blur_rgba(
     }
 }
 
-/// O(W * H) separable running-sum box blur on a single-channel alpha plane.
+/// O(W * H) separable running-sum fractional box blur on a single-channel alpha plane.
 fn box_blur_alpha(
     alpha: &mut [u8],
     w: usize,
     h: usize,
-    rx: usize,
-    ry: usize,
+    kx: Option<FractionalBoxKernel>,
+    ky: Option<FractionalBoxKernel>,
     passes: usize,
 ) {
     let mut tmp = vec![0u8; w * h];
     for _ in 0..passes {
-        if rx > 0 {
-            let diam = (2 * rx + 1) as u32;
+        if let Some(k) = kx {
+            let m = k.core_radius;
+            let edge_w = k.edge_weight;
+            let inv = 1.0 / k.full_size;
             for y in 0..h {
                 let row = y * w;
                 let mut sum = 0u32;
-                for k in -(rx as isize)..=(rx as isize) {
-                    if k >= 0 && (k as usize) < w {
-                        sum += u32::from(alpha[row + k as usize]);
-                    }
+                for x0 in 0..=(m.min(w.saturating_sub(1))) {
+                    sum += u32::from(alpha[row + x0]);
                 }
                 for x in 0..w {
-                    tmp[row + x] = (sum / diam) as u8;
-                    let out_x = x as isize - rx as isize;
+                    let lo_idx = x as isize - (m as isize + 1);
+                    let hi_idx = x + m + 1;
+                    let mut edge = 0u32;
+                    if lo_idx >= 0 {
+                        edge += u32::from(alpha[row + lo_idx as usize]);
+                    }
+                    if hi_idx < w {
+                        edge += u32::from(alpha[row + hi_idx]);
+                    }
+                    tmp[row + x] = ((sum as f32 + edge as f32 * edge_w) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let out_x = x as isize - m as isize;
                     if out_x >= 0 {
                         sum -= u32::from(alpha[row + out_x as usize]);
                     }
-                    let in_x = x + rx + 1;
-                    if in_x < w {
-                        sum += u32::from(alpha[row + in_x]);
+                    if hi_idx < w {
+                        sum += u32::from(alpha[row + hi_idx]);
                     }
                 }
             }
             alpha.copy_from_slice(&tmp);
         }
-        if ry > 0 {
-            let diam = (2 * ry + 1) as u32;
+        if let Some(k) = ky {
+            let m = k.core_radius;
+            let edge_w = k.edge_weight;
+            let inv = 1.0 / k.full_size;
             for x in 0..w {
                 let mut sum = 0u32;
-                for k in -(ry as isize)..=(ry as isize) {
-                    if k >= 0 && (k as usize) < h {
-                        sum += u32::from(alpha[k as usize * w + x]);
-                    }
+                for y0 in 0..=(m.min(h.saturating_sub(1))) {
+                    sum += u32::from(alpha[y0 * w + x]);
                 }
                 for y in 0..h {
-                    tmp[y * w + x] = (sum / diam) as u8;
-                    let out_y = y as isize - ry as isize;
+                    let lo_idx = y as isize - (m as isize + 1);
+                    let hi_idx = y + m + 1;
+                    let mut edge = 0u32;
+                    if lo_idx >= 0 {
+                        edge += u32::from(alpha[lo_idx as usize * w + x]);
+                    }
+                    if hi_idx < h {
+                        edge += u32::from(alpha[hi_idx * w + x]);
+                    }
+                    tmp[y * w + x] = ((sum as f32 + edge as f32 * edge_w) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let out_y = y as isize - m as isize;
                     if out_y >= 0 {
                         sum -= u32::from(alpha[out_y as usize * w + x]);
                     }
-                    let in_y = y + ry + 1;
-                    if in_y < h {
-                        sum += u32::from(alpha[in_y * w + x]);
+                    if hi_idx < h {
+                        sum += u32::from(alpha[hi_idx * w + x]);
                     }
                 }
             }

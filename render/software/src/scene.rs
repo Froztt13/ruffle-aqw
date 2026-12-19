@@ -329,7 +329,8 @@ impl CommandHandler for SceneExecutor<'_> {
                 SoftwareDraw::Stroke {
                     path,
                     width_px,
-                    cap,
+                    start_cap,
+                    end_cap,
                     join,
                     miter_limit,
                     scale_x,
@@ -338,7 +339,7 @@ impl CommandHandler for SceneExecutor<'_> {
                 } => {
                     let (eff_width, in_device_space) =
                         compute_stroke_width(&transform.matrix, *width_px, *scale_x, *scale_y);
-                    let stroke = make_stroke(eff_width, *cap, *join, *miter_limit);
+                    let stroke = make_stroke(eff_width, *start_cap, *end_cap, *join, *miter_limit);
                     self.ctx.set_stroke(stroke);
 
                     if in_device_space {
