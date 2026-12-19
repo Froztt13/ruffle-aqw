@@ -4,8 +4,10 @@ use std::cell::{Cell, RefCell};
 
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
+use crate::avm1::globals::date::Date;
+use crate::avm1::globals::object::define_listeners;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{NativeObject, Object, Value};
+use crate::avm1::{Attribute, NativeObject, Object, Value};
 use crate::avm1_stub;
 use crate::backend::ui::{FileDialogSelection, FileFilter};
 use crate::string::AvmString;
@@ -34,22 +36,18 @@ impl<'gc> FileReferenceObject<'gc> {
 
         self.0.is_initialised.set(true);
 
-        let date_proto = activation.prototypes().date_constructor;
-        if let Some(creation_time) = result.creation_time()
-            && let Ok(Value::Object(obj)) = date_proto.construct(
-                activation,
-                &[(creation_time.timestamp_millis() as f64).into()],
-            )
-        {
+        let date_proto = activation.resolve_prototype([istr!("Date")]);
+        if let Some(creation_time) = result.creation_time() {
+            let date = Date::from_utc(creation_time);
+            let native = NativeObject::Date(Gc::new(mc, date.into()));
+            let obj = Object::new_with_native(activation.strings(), date_proto, native);
             unlock!(write, FileReferenceData, creation_date).set(Some(obj));
         }
 
-        if let Some(modification_time) = result.modification_time()
-            && let Ok(Value::Object(obj)) = date_proto.construct(
-                activation,
-                &[(modification_time.timestamp_millis() as f64).into()],
-            )
-        {
+        if let Some(modification_time) = result.modification_time() {
+            let date = Date::from_utc(modification_time);
+            let native = NativeObject::Date(Gc::new(mc, date.into()));
+            let obj = Object::new_with_native(activation.strings(), date_proto, native);
             unlock!(write, FileReferenceData, modification_date).set(Some(obj));
         }
 
@@ -424,12 +422,21 @@ pub fn upload<'gc>(
                 None => "file".to_string(),
             };
 
+            let field_name = match args.get(1) {
+                Some(Value::Undefined | Value::Null) | None => "Filedata".to_string(),
+                Some(v) => v.coerce_to_string(activation)?.to_string(),
+            };
+
+            let post_data = file_reference.0.post_data.get().map(|s| s.to_string());
+
             let process = crate::loader::upload_file(
                 activation.context,
                 this,
                 url_string,
                 file_reference.0.data.borrow().clone(),
                 file_name,
+                field_name,
+                post_data,
             );
 
             activation.context.navigator.spawn_future(process);
@@ -452,5 +459,8 @@ fn constructor<'gc>(
         activation.gc(),
         NativeObject::FileReference(FileReferenceObject::new(activation.gc())),
     );
+
+    define_listeners(activation, this, [], Attribute::empty());
+
     Ok(Value::Undefined)
 }

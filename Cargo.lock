@@ -99,7 +99,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -233,7 +233,7 @@ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
 name = "asc"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
 ]
@@ -392,6 +392,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitter"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2c0e47498147b8c7df046db864c63b6d39c9536e17492d74ec32465421feb38"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -453,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "build_playerglobal"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "asc",
  "clap",
@@ -617,9 +623,9 @@ dependencies = [
 
 [[package]]
 name = "chardetng"
-version = "0.1.17"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea"
+checksum = "13de944a44b5064ee5d3a5ceccc49a41bfec50f2580e66f82e87703acdb88b53"
 dependencies = [
  "cfg-if",
  "encoding_rs",
@@ -784,9 +790,9 @@ dependencies = [
 
 [[package]]
 name = "convert_case"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "affbf0190ed2caf063e3def54ff444b449371d55c58e513a95ab98eca50adb49"
+checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -875,15 +881,6 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
-
-[[package]]
-name = "core_maths"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
-dependencies = [
- "libm",
-]
 
 [[package]]
 name = "coreaudio-rs"
@@ -1360,7 +1357,7 @@ dependencies = [
  "bitflags 2.13.2",
  "emath",
  "epaint",
- "itertools 0.15.0",
+ "itertools",
  "log",
  "nohash-hasher",
  "profiling",
@@ -1380,7 +1377,7 @@ dependencies = [
  "epaint",
  "log",
  "profiling",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "type-map",
  "web-time",
  "wgpu",
@@ -1418,7 +1415,7 @@ dependencies = [
  "egui",
  "enum-map",
  "image",
- "itertools 0.15.0",
+ "itertools",
  "log",
  "profiling",
 ]
@@ -1486,9 +1483,9 @@ dependencies = [
 
 [[package]]
 name = "enumset"
-version = "1.1.13"
+version = "1.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "839c4174b41e75c8f7306110b2c51996a293b8d1d850edd529011841d9fede7d"
+checksum = "2e6bd2d7c76d078cd7a460fa169f778c42c026fe16d90e37d7a45d37181bdce5"
 dependencies = [
  "enumset_derive",
 ]
@@ -1618,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "exporter"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1633,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "exporter_integration_tests"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1691,12 +1688,12 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "flash-lso"
-version = "0.6.0"
-source = "git+https://github.com/ruffle-rs/rust-flash-lso?rev=61b717248aae853a4f5d8a103eba704268d286c8#61b717248aae853a4f5d8a103eba704268d286c8"
+version = "0.7.0"
+source = "git+https://github.com/ruffle-rs/rust-flash-lso?rev=11a0836a52c4aacbca96d8299bffd12f9715eec2#11a0836a52c4aacbca96d8299bffd12f9715eec2"
 dependencies = [
  "enumset",
  "nom 8.0.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1757,7 +1754,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54f0d287c53ffd184d04d8677f590f4ac5379785529e5e08b1c8083acdd5c198"
 dependencies = [
  "memchr",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1788,7 +1785,7 @@ dependencies = [
  "ignore",
  "intl-memoizer",
  "log",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "unic-langid",
 ]
 
@@ -1803,10 +1800,10 @@ dependencies = [
 
 [[package]]
 name = "flv-rs"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "bitflags 2.13.2",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1850,16 +1847,15 @@ dependencies = [
 
 [[package]]
 name = "fontdb"
-version = "0.23.0"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "457e789b3d1202543297a350643cf459f836cade38934e7a4cf6a39e7cde2905"
+checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
 dependencies = [
  "fontconfig-parser",
  "log",
  "memmap2",
  "slotmap",
  "tinyvec",
- "ttf-parser",
 ]
 
 [[package]]
@@ -1906,9 +1902,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2113,11 +2109,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2237,7 +2231,7 @@ dependencies = [
  "http",
  "js-sys",
  "pin-project",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -2285,7 +2279,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "windows 0.62.2",
 ]
 
@@ -2324,7 +2318,7 @@ source = "git+https://github.com/ruffle-rs/h263-rs?rev=8215bc7a716f0aa7e0a9bbe97
 dependencies = [
  "bitflags 2.13.2",
  "num-traits",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2332,7 +2326,7 @@ name = "h263-rs-deblock"
 version = "0.1.0"
 source = "git+https://github.com/ruffle-rs/h263-rs?rev=8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82#8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82"
 dependencies = [
- "itertools 0.15.0",
+ "itertools",
  "wide",
 ]
 
@@ -2618,6 +2612,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2711,15 +2707,6 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "itertools"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
@@ -2785,7 +2772,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link",
 ]
@@ -2842,12 +2829,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jpeg-decoder"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
-
-[[package]]
 name = "jpegxr"
 version = "0.3.1"
 source = "git+https://github.com/ruffle-rs/jpegxr?rev=86cc1749d493288f53d7290ac3eb7082c475b5d9#86cc1749d493288f53d7290ac3eb7082c475b5d9"
@@ -2855,7 +2836,7 @@ dependencies = [
  "bindgen",
  "cc",
  "libc",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3246,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "mocket"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3293,13 +3274,13 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "unicode-ident",
 ]
 
 [[package]]
 name = "naga-agal"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "bitflags 2.13.2",
  "insta",
@@ -3310,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "naga-pixelbender"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "naga",
@@ -3326,7 +3307,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3389,7 +3370,7 @@ dependencies = [
 [[package]]
 name = "nihav_codec_support"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=12d0bdf10a85641dc2de3d6900c747894431ed77#12d0bdf10a85641dc2de3d6900c747894431ed77"
+source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=b412f20bb62d3e84a022e34a2cdb08f84584a58f#b412f20bb62d3e84a022e34a2cdb08f84584a58f"
 dependencies = [
  "nihav_core",
 ]
@@ -3397,12 +3378,12 @@ dependencies = [
 [[package]]
 name = "nihav_core"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=12d0bdf10a85641dc2de3d6900c747894431ed77#12d0bdf10a85641dc2de3d6900c747894431ed77"
+source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=b412f20bb62d3e84a022e34a2cdb08f84584a58f#b412f20bb62d3e84a022e34a2cdb08f84584a58f"
 
 [[package]]
 name = "nihav_duck"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=12d0bdf10a85641dc2de3d6900c747894431ed77#12d0bdf10a85641dc2de3d6900c747894431ed77"
+source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=b412f20bb62d3e84a022e34a2cdb08f84584a58f#b412f20bb62d3e84a022e34a2cdb08f84584a58f"
 dependencies = [
  "nihav_codec_support",
  "nihav_core",
@@ -4182,7 +4163,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pixel_bender"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "byteorder",
  "num-derive",
@@ -4190,12 +4171,12 @@ dependencies = [
  "pest",
  "pest_derive",
  "serde_json",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "pixel_bender_assembly_tests"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4221,7 +4202,7 @@ checksum = "546b279bf0638ee811d9e47de2ca5b66575a543035d79fdf83959dd2f5c3b4c3"
 dependencies = [
  "base64 0.22.1",
  "indexmap",
- "quick-xml",
+ "quick-xml 0.37.5",
  "serde",
  "time",
 ]
@@ -4415,6 +4396,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4554,7 +4544,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4743,24 +4733,24 @@ dependencies = [
 
 [[package]]
 name = "ruffle_common"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "fnv",
  "gc-arena",
  "hashbrown 0.17.1",
- "quick-xml",
+ "quick-xml 0.41.0",
  "regress",
  "ruffle_macros",
  "ruffle_wstr",
  "swf 0.4.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "url",
 ]
 
 [[package]]
 name = "ruffle_core"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -4789,10 +4779,11 @@ dependencies = [
  "id3",
  "image",
  "indexmap",
- "itertools 0.14.0",
+ "itertools",
  "jpegxr",
  "linkme",
  "lzma-rs",
+ "memchr",
  "naga-agal",
  "nellymoser-rs",
  "num-bigint",
@@ -4800,7 +4791,7 @@ dependencies = [
  "num-traits",
  "percent-encoding",
  "png",
- "quick-xml",
+ "quick-xml 0.41.0",
  "rand",
  "realfft",
  "regress",
@@ -4816,7 +4807,7 @@ dependencies = [
  "smallvec",
  "swf 0.4.0",
  "symphonia",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "tracy-client",
  "ttf-parser",
@@ -4828,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_desktop"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -4857,6 +4848,7 @@ dependencies = [
  "rand",
  "reqwest",
  "rfd",
+ "ruffle_common",
  "ruffle_core",
  "ruffle_frontend_utils",
  "ruffle_render",
@@ -4866,7 +4858,7 @@ dependencies = [
  "rustc-demangle",
  "serde_json",
  "sys-locale",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "toml_edit",
  "tracing",
@@ -4890,7 +4882,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_frontend_utils"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "async-channel",
  "async-io",
@@ -4900,12 +4892,13 @@ dependencies = [
  "futures-lite",
  "macro_rules_attribute",
  "reqwest",
+ "ruffle_common",
  "ruffle_core",
  "ruffle_http_cache",
  "ruffle_render",
  "socket2",
  "tempfile",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "toml_edit",
  "tracing",
@@ -4916,7 +4909,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_fs_tests_runner"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "libtest-mimic",
@@ -4927,7 +4920,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_fuzzer"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4938,7 +4931,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_http_cache"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "http",
  "tracing",
@@ -4947,7 +4940,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_input_format"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -4956,7 +4949,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_macros"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4965,7 +4958,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_render"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "approx",
  "byteorder",
@@ -4978,7 +4971,6 @@ dependencies = [
  "hashbrown 0.17.1",
  "image",
  "indexmap",
- "jpeg-decoder",
  "jpegxr",
  "lyon",
  "lyon_geom",
@@ -4992,15 +4984,16 @@ dependencies = [
  "serde",
  "smallvec",
  "swf 0.4.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "wasm-bindgen",
  "wgpu",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "ruffle_render_canvas"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "js-sys",
  "log",
@@ -5013,7 +5006,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_render_webgl"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -5021,14 +5014,14 @@ dependencies = [
  "ruffle_render",
  "ruffle_web_common",
  "swf 0.4.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "wasm-bindgen",
  "web-sys",
 ]
 
 [[package]]
 name = "ruffle_render_wgpu"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "bytemuck",
  "clap",
@@ -5055,7 +5048,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_scanner"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -5073,7 +5066,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_socket_format"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5081,7 +5074,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_test_framework"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "approx",
@@ -5114,17 +5107,17 @@ dependencies = [
 
 [[package]]
 name = "ruffle_video"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "ruffle_render",
  "slotmap",
  "swf 0.4.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ruffle_video_external"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "bzip2",
  "hex",
@@ -5138,7 +5131,7 @@ dependencies = [
  "slotmap",
  "swf 0.4.0",
  "tempfile",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
  "tracing-wasm",
@@ -5148,7 +5141,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_video_software"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "flate2",
  "h263-rs",
@@ -5161,12 +5154,12 @@ dependencies = [
  "ruffle_video",
  "slotmap",
  "swf 0.4.0",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ruffle_web"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -5174,7 +5167,6 @@ dependencies = [
  "console_error_panic_hook",
  "futures",
  "futures-util",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "gloo-net",
  "js-sys",
@@ -5189,7 +5181,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "slotmap",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
@@ -5204,7 +5196,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_web_common"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "tracing",
  "wasm-bindgen",
@@ -5212,14 +5204,14 @@ dependencies = [
 
 [[package]]
 name = "ruffle_web_safari"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "objc2 0.6.5",
 ]
 
 [[package]]
 name = "ruffle_wstr"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 
 [[package]]
 name = "rustc-demangle"
@@ -5616,7 +5608,7 @@ checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
 dependencies = [
  "num-bigint",
  "num-traits",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "time",
 ]
 
@@ -5763,7 +5755,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stub-report"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5801,7 +5793,7 @@ name = "swf"
 version = "0.4.0"
 dependencies = [
  "bitflags 2.13.2",
- "bitstream-io",
+ "bitter",
  "encoding_rs",
  "enum-map",
  "flate2",
@@ -5832,15 +5824,16 @@ dependencies = [
 
 [[package]]
 name = "swfasm"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8a72ec79431650a734b424d517f78f0b3808aca20e1cc2b4776ce9e4c382a79"
+checksum = "1b6843a7761e904e16c32acd2e6071ebb2466ba9efb51a68068dc8fecbef6d9d"
 dependencies = [
  "anyhow",
  "rascal",
  "ron",
  "serde",
  "swf 0.4.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempfile",
 ]
 
 [[package]]
@@ -6022,7 +6015,7 @@ dependencies = [
 
 [[package]]
 name = "tests"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.9.0-nightly.2026.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6052,11 +6045,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.18",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -6072,13 +6065,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -6356,7 +6349,7 @@ checksum = "050686193eb999b4bb3bc2acfa891a13da00f79734704c4b8b4ef1a10b368a3c"
 dependencies = [
  "crossbeam-channel",
  "symlink",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "time",
  "tracing-subscriber",
 ]
@@ -6476,9 +6469,6 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
-dependencies = [
- "core_maths",
-]
 
 [[package]]
 name = "type-map"
@@ -6611,9 +6601,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -6680,7 +6670,7 @@ dependencies = [
  "log",
  "peniko",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6943,7 +6933,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54cb1e9dc49da91950bdfd8b848c49330536d9d1fb03d4bfec8cae50caa50ae3"
 dependencies = [
  "proc-macro2",
- "quick-xml",
+ "quick-xml 0.37.5",
  "quote",
 ]
 
@@ -7063,7 +7053,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 1.1.0",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-wasm",
@@ -7152,7 +7142,7 @@ dependencies = [
  "renderdoc-sys",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -7180,7 +7170,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a15a635a2a2ec0b9787589f17dbbffaa7960e779bcf0348a67f73c3e7665f9eb"
 dependencies = [
  "parking_lot",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracy-client",
  "wgpu",
 ]

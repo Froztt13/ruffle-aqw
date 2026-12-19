@@ -350,10 +350,11 @@ pub fn create_timer<'gc>(
     // Otherwise, set a repeat count of 0 (repeat indefinitely)
     //
     // We start the timer immediately
+    let mc = activation.gc();
     let id = activation
         .context
         .timers
-        .add_timer(callback, interval, is_timeout);
+        .add_timer_with_id(mc, callback, interval, is_timeout);
 
     Ok(id.into())
 }
@@ -367,7 +368,7 @@ pub fn clear_interval<'gc>(
         .get(0)
         .unwrap_or(&Value::Undefined)
         .coerce_to_i32(activation)?;
-    if !activation.context.timers.remove(id) {
+    if !activation.context.timers.remove_timer_by_id(id) {
         tracing::info!("clearInterval: Timer {} does not exist", id);
     }
 
@@ -484,13 +485,9 @@ pub fn unescape<'gc>(
 pub struct SystemPrototypes<'gc> {
     pub object: Object<'gc>,
     pub object_constructor: Object<'gc>,
-    pub array_constructor: Object<'gc>,
-    pub shared_object_constructor: Object<'gc>,
-    pub date_constructor: Object<'gc>,
-    pub file_reference: Object<'gc>,
 }
 
-pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>) {
+pub fn load_playerglobal(context: &mut UpdateContext) {
     let movie_data = SwfMovieData::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
         .expect("playerglobal_avm1.swf should be valid");
     let movie = SwfMovie::new(context.gc(), movie_data);
@@ -596,11 +593,12 @@ pub fn create_globals<'gc>(
     let globals = Object::new_without_proto(context.gc());
     let decls = declare_properties! {
         // ASnative doesn't seem to have an ASnative index (searched in `ASnative(0..10000, 0..10000)`).
-        "ASnative" => method(asnative::asnative; DONT_ENUM);
+        // It also has no `__proto__`!
+        "ASnative" => method(@Bare asnative::asnative; DONT_ENUM);
         // TODO: ASconstructor
         "Object" => value(object.constr; DONT_ENUM);
         "Function" => value(function.constr; DONT_ENUM | VERSION_6);
-        // TODO: enableDebugConsole - is this only present in the debugger version of FP?
+        // skipped: enableDebugConsole - this is only present in the debugger version of FP
         "NaN" => property(get_nan; DONT_ENUM);
         "Infinity" => property(get_infinity; DONT_ENUM);
 
@@ -773,10 +771,6 @@ pub fn create_globals<'gc>(
         SystemPrototypes {
             object: object.proto,
             object_constructor: object.constr,
-            array_constructor: array.constr,
-            shared_object_constructor: shared_object.constr,
-            date_constructor: date.constr,
-            file_reference: file_reference.proto,
         },
         globals,
     )

@@ -9,7 +9,6 @@ use crate::string::{SwfStr, WINDOWS_1252};
 use crate::tag_code::TagCode;
 use crate::types::*;
 use crate::write::write_swf;
-use std::borrow::Cow;
 use std::fs::File;
 
 #[expect(dead_code)]
@@ -24,6 +23,7 @@ pub fn echo_swf(filename: &str) {
 pub type TestData<T> = (u8, T, Vec<u8>);
 pub type TagTestData = TestData<Tag<'static>>;
 pub type Avm1TestData = TestData<Action<'static>>;
+pub type Avm1PushTestData = TestData<Vec<Value<'static>>>;
 pub type Avm2TestData = TestData<AbcFile>;
 
 pub fn tag_tests() -> Vec<TagTestData> {
@@ -165,9 +165,9 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 format: BitmapFormat::Rgb32,
                 width: 8,
                 height: 8,
-                data: Cow::Borrowed(&[
+                data: &[
                     120, 218, 251, 207, 192, 240, 255, 255, 8, 198, 0, 4, 128, 127, 129,
-                ]),
+                ],
             }),
             read_tag_bytes_from_file(
                 "tests/swfs/DefineBitsLossless.swf",
@@ -182,9 +182,9 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 format: BitmapFormat::Rgb32,
                 width: 8,
                 height: 8,
-                data: Cow::Borrowed(&[
+                data: &[
                     120, 218, 107, 96, 96, 168, 107, 24, 193, 24, 0, 227, 81, 63, 129,
-                ]),
+                ],
             }),
             read_tag_bytes_from_file(
                 "tests/swfs/DefineBitsLossless2.swf",
@@ -1757,6 +1757,13 @@ pub fn tag_tests() -> Vec<TagTestData> {
             ),
         ),
         (
+            10,
+            Tag::EnableTelemetry {
+                password_hash: &[1, 2, 3],
+            },
+            vec![0x45, 0x17, 0, 0, 1, 2, 3],
+        ),
+        (
             6,
             Tag::ExportAssets(vec![ExportedAsset {
                 id: 2,
@@ -1807,6 +1814,28 @@ pub fn tag_tests() -> Vec<TagTestData> {
         (
             8,
             Tag::ImportAssets {
+                url: "ExportAssets-CS6.swf".into(),
+                imports: vec![ExportedAsset {
+                    id: 1,
+                    name: "Test💯".into(),
+                }],
+            },
+            read_tag_bytes_from_file("tests/swfs/ImportAssets-CS6.swf", TagCode::ImportAssets),
+        ),
+        (
+            8,
+            Tag::ImportAssets2 {
+                url: "ExportAssets-CS6.swf".into(),
+                imports: vec![ExportedAsset {
+                    id: 1,
+                    name: "Test💯".into(),
+                }],
+            },
+            read_tag_bytes_from_file("tests/swfs/ImportAssets2-CS6.swf", TagCode::ImportAssets2),
+        ),
+        (
+            7,
+            Tag::ImportAssets2 {
                 url: "ExportAssets-CS6.swf".into(),
                 imports: vec![ExportedAsset {
                     id: 1,
@@ -2650,103 +2679,8 @@ pub fn avm1_tests() -> Vec<Avm1TestData> {
         (3, Action::PreviousFrame, vec![0x05]),
         (
             4,
-            Action::Push(Push {
-                values: vec![Value::Str(
-                    SwfStr::from_str_with_encoding("test", WINDOWS_1252).unwrap(),
-                )],
-            }),
-            vec![0x96, 6, 0, 0, 116, 101, 115, 116, 0],
-        ),
-        (
-            4,
-            Action::Push(Push {
-                values: vec![Value::Float(0.0)],
-            }),
-            vec![0x96, 5, 0, 1, 0, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Double(1.5)],
-            }),
-            vec![0x96, 9, 0, 6, 0, 0, 248, 63, 0, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Null],
-            }),
-            vec![0x96, 1, 0, 2],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Undefined],
-            }),
-            vec![0x96, 1, 0, 3],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Null, Value::Undefined],
-            }),
-            vec![0x96, 2, 0, 2, 3],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Register(1)],
-            }),
-            vec![0x96, 2, 0, 4, 1],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Bool(false)],
-            }),
-            vec![0x96, 2, 0, 5, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Bool(true)],
-            }),
-            vec![0x96, 2, 0, 5, 1],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Double(0.0)],
-            }),
-            vec![0x96, 9, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Int(31)],
-            }),
-            vec![0x96, 5, 0, 7, 31, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Int(-50)],
-            }),
-            vec![0x96, 5, 0, 7, 206, 255, 255, 255],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::ConstantPool(77)],
-            }),
-            vec![0x96, 2, 0, 8, 77],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::ConstantPool(257)],
-            }),
-            vec![0x96, 3, 0, 9, 1, 1],
+            Action::Push(PushValues::from_raw(&[0, 0] /* an empty string */)),
+            vec![0x96, 2, 0, 0, 0],
         ),
         (4, Action::RandomNumber, vec![0x30]),
         (
@@ -2821,6 +2755,47 @@ pub fn avm1_tests() -> Vec<Avm1TestData> {
                 0x65, 0x00, 0x1c, 0x47, 0x3e,
             ],
         ),
+    ]
+}
+
+pub fn avm1_push_tests() -> Vec<Avm1PushTestData> {
+    vec![
+        (
+            4,
+            vec![Value::Str(
+                SwfStr::from_str_with_encoding("test", WINDOWS_1252).unwrap(),
+            )],
+            vec![0x96, 6, 0, 0, 116, 101, 115, 116, 0],
+        ),
+        (4, vec![Value::Float(0.0)], vec![0x96, 5, 0, 1, 0, 0, 0, 0]),
+        (
+            5,
+            vec![Value::Double(1.5)],
+            vec![0x96, 9, 0, 6, 0, 0, 248, 63, 0, 0, 0, 0],
+        ),
+        (5, vec![Value::Null], vec![0x96, 1, 0, 2]),
+        (5, vec![Value::Undefined], vec![0x96, 1, 0, 3]),
+        (
+            5,
+            vec![Value::Null, Value::Undefined],
+            vec![0x96, 2, 0, 2, 3],
+        ),
+        (5, vec![Value::Register(1)], vec![0x96, 2, 0, 4, 1]),
+        (5, vec![Value::Bool(false)], vec![0x96, 2, 0, 5, 0]),
+        (5, vec![Value::Bool(true)], vec![0x96, 2, 0, 5, 1]),
+        (
+            5,
+            vec![Value::Double(0.0)],
+            vec![0x96, 9, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (5, vec![Value::Int(31)], vec![0x96, 5, 0, 7, 31, 0, 0, 0]),
+        (
+            5,
+            vec![Value::Int(-50)],
+            vec![0x96, 5, 0, 7, 206, 255, 255, 255],
+        ),
+        (5, vec![Value::ConstantPool(77)], vec![0x96, 2, 0, 8, 77]),
+        (5, vec![Value::ConstantPool(257)], vec![0x96, 3, 0, 9, 1, 1]),
     ]
 }
 

@@ -20,15 +20,15 @@
     touch-action: none;
     user-select: none;
     -webkit-tap-highlight-color: transparent;
+}
 
-    /* Ruffle's width/height CSS interferes with Safari's fullscreen CSS. */
+/* Ruffle's width/height CSS interferes with Safari's fullscreen CSS. */
 
-    /* Ensure that Safari's fullscreen mode actually fills the screen. */
-    & (:-webkit-full-screen) {
-        display: block;
-        width: 100% !important;
-        height: 100% !important;
-    }
+/* Ensure that Safari's fullscreen mode actually fills the screen. */
+:host(:-webkit-full-screen) {
+    display: block;
+    width: 100% !important;
+    height: 100% !important;
 }
 
 .hidden {
@@ -44,7 +44,10 @@
 #splash-screen,
 #message-overlay {
     position: absolute;
-    inset: 0;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: 0;
 }
 
 #container {
@@ -127,7 +130,10 @@
 
 #panic-details-modal {
     position: absolute;
-    inset: 0;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: 0;
     background: #0008;
     display: flex;
     align-items: center;

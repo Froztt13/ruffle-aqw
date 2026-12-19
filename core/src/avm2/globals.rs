@@ -2,7 +2,7 @@ use crate::avm2::activation::Activation;
 use crate::avm2::api_version::ApiVersion;
 use crate::avm2::class::{BuiltinType, Class};
 use crate::avm2::domain::Domain;
-use crate::avm2::object::{ClassObject, ScriptObject};
+use crate::avm2::object::{ClassObject, ScriptObject, WorkerObject};
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::{Avm2, Error, Multiname, Namespace, QName};
@@ -233,6 +233,9 @@ pub struct SystemClassDefs<'gc> {
     pub urlrequestheader: Class<'gc>,
     pub contentelement: Class<'gc>,
     pub contextmenuitem: Class<'gc>,
+    pub jpegencoder_options: Class<'gc>,
+    pub jpegxrencoder_options: Class<'gc>,
+    pub pngencoder_options: Class<'gc>,
 }
 
 impl<'gc> SystemClasses<'gc> {
@@ -414,6 +417,9 @@ impl<'gc> SystemClassDefs<'gc> {
             urlrequestheader: object,
             contentelement: object,
             contextmenuitem: object,
+            jpegencoder_options: object,
+            jpegxrencoder_options: object,
+            pngencoder_options: object,
         }
     }
 }
@@ -695,6 +701,7 @@ pub fn init_native_system_classes(activation: &mut Activation<'_, '_>) {
             ("flash.display", "AVM1Movie", avm1movie),
             ("flash.display", "Bitmap", bitmap),
             ("flash.display", "BitmapData", bitmapdata),
+            ("flash.display", "DisplayObject", display_object),
             ("flash.display", "Scene", scene),
             ("flash.display", "FrameLabel", framelabel),
             ("flash.display", "Graphics", graphics),
@@ -818,6 +825,13 @@ pub fn init_native_system_classes(activation: &mut Activation<'_, '_>) {
             ("flash.display", "GraphicsSolidFill", graphicssolidfill),
             ("flash.display", "GraphicsShaderFill", graphicsshaderfill),
             ("flash.display", "GraphicsStroke", graphicsstroke),
+            ("flash.display", "JPEGEncoderOptions", jpegencoder_options),
+            (
+                "flash.display",
+                "JPEGXREncoderOptions",
+                jpegxrencoder_options
+            ),
+            ("flash.display", "PNGEncoderOptions", pngencoder_options),
             ("flash.display", "Sprite", sprite),
             ("flash.display3D.textures", "CubeTexture", cubetexture),
             (
@@ -869,4 +883,8 @@ pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>, domain: Domain<'
         .avm2
         .stage_domain()
         .init_default_domain_memory(context);
+
+    // The primordial worker exists for the player's entire lifetime.
+    let primordial = WorkerObject::new_primordial(context);
+    context.avm2.current_worker = Some(primordial);
 }

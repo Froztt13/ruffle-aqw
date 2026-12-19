@@ -55,7 +55,7 @@ mod net_connection;
 mod orphan_manager;
 pub mod pixel_bender;
 mod player;
-mod prelude;
+mod shared_object;
 pub mod socket;
 mod streams;
 pub mod string;
@@ -79,7 +79,7 @@ pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
-pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack};
+pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
 /// Turu: catch-up frame cap for frontends that skip late renders (`Player::set_skip_late_renders`).
 pub use player::{SKIP_RENDER_CATCHUP_WINDOW_MS, skip_render_max_frames};
 pub use ruffle_common::duration::FloatDuration;

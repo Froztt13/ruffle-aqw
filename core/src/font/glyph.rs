@@ -1,14 +1,15 @@
 use crate::context::RenderContext;
 use crate::drawing::Drawing;
 use crate::font::FontAtlasGlyph;
-use crate::prelude::*;
 use crate::tessellation_cache::TessellationCache;
 use ruffle_render::backend::null::NullBitmapSource;
 use ruffle_render::backend::{RenderBackend, ShapeHandle};
+use ruffle_render::matrix::Matrix;
 use ruffle_render::tessellator::{EdgeMode, edge_mode};
 use ruffle_render::transform::Transform;
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
+use swf::{Point, Rectangle, Twips};
 
 #[derive(Debug, Clone)]
 enum SwfGlyphOrShape {
@@ -268,7 +269,7 @@ impl Glyph {
         }
     }
 
-    pub fn renderable<'gc>(&self, context: &mut RenderContext<'_, 'gc>) -> bool {
+    pub fn renderable(&self, context: &mut RenderContext) -> bool {
         // AQW build: an SWF glyph always has a shape (no need to tessellate it at scale 1 to
         // know; with Flash-style edges it's drawn from tessellations at its size).
         if matches!(self.shape, GlyphShape::Swf(_)) {
@@ -277,7 +278,7 @@ impl Glyph {
         self.glyph_render_data(context.renderer).is_some()
     }
 
-    pub fn render<'gc>(&self, context: &mut RenderContext<'_, 'gc>) {
+    pub fn render(&self, context: &mut RenderContext) {
         use ruffle_render::commands::CommandHandler;
 
         // AQW build: with Flash-style edges, a glyph is tessellated at the size it's drawn: its
@@ -340,7 +341,7 @@ pub enum GlyphRef<'a> {
     Ref(Ref<'a, Glyph>),
 }
 
-impl<'a> std::ops::Deref for GlyphRef<'a> {
+impl std::ops::Deref for GlyphRef<'_> {
     type Target = Glyph;
 
     fn deref(&self) -> &Self::Target {

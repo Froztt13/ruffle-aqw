@@ -5,10 +5,52 @@ use crate::{
     tag_code::TagCode,
     types::*,
 };
-use bitstream_io::BitRead;
+use bitter::{BigEndianReader, BitReader as _};
 use simple_asn1::ASN1Block;
-use std::borrow::Cow;
+
 use std::io::{self, Read};
+use std::ops::{Deref, DerefMut};
+
+/// Lightweight RAII drop guard compatible with Rust 1.99 (`std::mem::DropGuard` stabilized in 1.100).
+struct DropGuard<T, F: FnOnce(T)> {
+    value: Option<T>,
+    on_drop: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> DropGuard<T, F> {
+    #[inline]
+    fn new(value: T, on_drop: F) -> Self {
+        Self {
+            value: Some(value),
+            on_drop: Some(on_drop),
+        }
+    }
+}
+
+impl<T, F: FnOnce(T)> Deref for DropGuard<T, F> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("DropGuard value present")
+    }
+}
+
+impl<T, F: FnOnce(T)> DerefMut for DropGuard<T, F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("DropGuard value present")
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
+    #[inline]
+    fn drop(&mut self) {
+        if let (Some(value), Some(on_drop)) = (self.value.take(), self.on_drop.take()) {
+            on_drop(value);
+        }
+    }
+}
 
 /// Maximum buffer capacity for reading the SWF.
 ///
@@ -143,20 +185,27 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
         frame_rate,
         num_frames,
     };
-    let offset = reader.as_slice().as_ptr() as usize - data.as_ptr() as usize;
+
     // Remove the header.
     // As an alternative we could return the entire original buffer with header length,
     // but that's a nontrivial API change, probably not worth the effort.
+    let offset = reader.as_slice().as_ptr() as usize - data.as_ptr() as usize;
     data.drain(..offset);
-    let mut reader = Reader::new(&data, version);
 
     // Parse the first two tags, searching for the FileAttributes and SetBackgroundColor tags.
     // This metadata is useful, so we want to return it along with the header.
+    // Note that we don't use `read_tag`, as it would parse tags we may not care about, leading
+    // to wasted work.
+    let mut reader = Reader::new(&data, version);
+
     // In SWF8+, FileAttributes should be the first tag in the SWF.
     // FileAttributes anywhere else in the SWF are ignored.
-    let mut tag = reader.read_tag();
-    let file_attributes = if let Ok(Tag::FileAttributes(attributes)) = tag {
-        tag = reader.read_tag();
+    let mut tag = reader.read_raw_tag();
+    let file_attributes = if let Ok((tag_code, tag_reader)) = &mut tag
+        && *tag_code == TagCode::FileAttributes as u16
+        && let Ok(attributes) = tag_reader.read_file_attributes()
+    {
+        tag = reader.read_raw_tag();
         attributes
     } else {
         FileAttributes::default()
@@ -167,11 +216,14 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
     // return `None` in this case.
     let mut background_color = None;
     for _ in 0..2 {
-        if let Ok(Tag::SetBackgroundColor(color)) = tag {
+        if let Ok((tag_code, tag_reader)) = &mut tag
+            && *tag_code == TagCode::SetBackgroundColor as u16
+            && let Ok(color) = tag_reader.read_rgb()
+        {
             background_color = Some(color);
             break;
         };
-        tag = reader.read_tag();
+        tag = reader.read_raw_tag();
     }
 
     Ok(SwfBuf {
@@ -253,73 +305,78 @@ fn make_lzma_reader<'a, R: Read + 'a>(
     ))
 }
 
-struct BitReader<'a, 'b> {
-    bits: bitstream_io::BitReader<&'b mut &'a [u8], bitstream_io::BigEndian>,
+pub(crate) struct BitReader<'a> {
+    bits: BigEndianReader<'a>,
 }
 
-impl<'a, 'b> BitReader<'a, 'b> {
+impl<'a> BitReader<'a> {
     #[inline]
-    fn new(data: &'b mut &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
-            bits: bitstream_io::BitReader::new(data),
+            bits: BigEndianReader::new(data),
         }
     }
 
+    #[inline(always)]
+    fn eof() -> io::Error {
+        io::Error::from(io::ErrorKind::UnexpectedEof)
+    }
+
     #[inline]
-    fn read_bit(&mut self) -> io::Result<bool> {
-        self.bits.read_bit()
+    pub(crate) fn read_bit(&mut self) -> io::Result<bool> {
+        self.bits.read_bit().ok_or_else(Self::eof)
     }
 
     /// A variant of `read_ubits` for when the number of bits to read is
     /// a *c*ompile-*t*ime constant. This should be more efficient.
     #[inline]
-    fn read_ubits_ct<const NUM_BITS: u32>(&mut self) -> io::Result<u32> {
-        if NUM_BITS > 0 {
-            self.bits.read::<NUM_BITS, u32>()
-        } else {
-            Ok(0)
-        }
+    pub(crate) fn read_ubits_ct<const NUM_BITS: u32>(&mut self) -> io::Result<u32> {
+        const { assert!(NUM_BITS <= u32::BITS) };
+        let v = self.bits.read_bits(NUM_BITS).ok_or_else(Self::eof)?;
+        Ok(v as u32)
     }
 
     /// If `num_bits` is a compile-time constant, consider `read_ubits_ct` instead.
     #[inline]
-    fn read_ubits(&mut self, num_bits: u32) -> io::Result<u32> {
-        if num_bits > 0 {
-            self.bits.read_var(num_bits)
-        } else {
-            Ok(0)
-        }
+    pub(crate) fn read_ubits(&mut self, num_bits: u32) -> io::Result<u32> {
+        debug_assert!(num_bits <= u32::BITS);
+        let v = self.bits.read_bits(num_bits).ok_or_else(Self::eof)?;
+        Ok(v as u32)
     }
 
     #[inline]
-    fn read_sbits(&mut self, num_bits: u32) -> io::Result<i32> {
-        if num_bits > 0 {
-            self.bits.read_signed_var(num_bits)
-        } else {
-            Ok(0)
-        }
+    pub(crate) fn read_sbits(&mut self, num_bits: u32) -> io::Result<i32> {
+        debug_assert!(num_bits <= i32::BITS);
+        let v = self.bits.read_signed_bits(num_bits).ok_or_else(Self::eof)?;
+        Ok(v as i32)
     }
 
     #[inline]
-    fn read_sbits_fixed8(&mut self, num_bits: u32) -> io::Result<Fixed8> {
-        self.read_sbits(num_bits)
-            .map(|n| Fixed8::from_bits(n as i16))
+    pub(crate) fn read_sbits_fixed8(&mut self, num_bits: u32) -> io::Result<Fixed8> {
+        debug_assert!(num_bits <= i16::BITS);
+        let v = self.bits.read_signed_bits(num_bits).ok_or_else(Self::eof)?;
+        Ok(Fixed8::from_bits(v as i16))
     }
 
     #[inline]
-    fn read_sbits_twips(&mut self, num_bits: u32) -> io::Result<Twips> {
-        self.read_sbits(num_bits).map(Twips::new)
+    pub(crate) fn read_sbits_twips(&mut self, num_bits: u32) -> io::Result<Twips> {
+        debug_assert!(num_bits <= i32::BITS);
+        let v = self.bits.read_signed_bits(num_bits).ok_or_else(Self::eof)?;
+        Ok(Twips::new(v as i32))
     }
 
     #[inline]
-    fn read_fbits(&mut self, num_bits: u32) -> io::Result<Fixed16> {
-        self.read_sbits(num_bits).map(Fixed16::from_bits)
+    pub(crate) fn read_fbits(&mut self, num_bits: u32) -> io::Result<Fixed16> {
+        debug_assert!(num_bits <= i32::BITS);
+        let v = self.bits.read_signed_bits(num_bits).ok_or_else(Self::eof)?;
+        Ok(Fixed16::from_bits(v as i32))
     }
 
     #[inline]
-    fn reader(&mut self) -> &mut &'a [u8] {
-        self.bits.byte_align();
-        self.bits.reader().unwrap()
+    pub(crate) fn bytes_mut(&mut self) -> impl DerefMut<Target = &'a [u8]> {
+        let remainder = self.bits.remainder().data();
+        // Copy back the new (byte-aligned) reader position when dropped.
+        DropGuard::new(remainder, |rem| self.bits = BigEndianReader::new(rem))
     }
 }
 
@@ -374,12 +431,15 @@ impl<'a> Reader<'a> {
         &mut self.input
     }
 
-    fn bits<'b>(&'b mut self) -> BitReader<'a, 'b> {
-        BitReader::new(&mut self.input)
+    pub(crate) fn bits(&mut self) -> impl DerefMut<Target = BitReader<'a>> + '_ {
+        DropGuard::new(BitReader::new(self.input), |bits| {
+            // Copy back the new (byte-aligned) reader position when dropped.
+            self.input = bits.bits.remainder().data();
+        })
     }
 
     #[inline]
-    fn read_fixed8(&mut self) -> Result<Fixed8> {
+    pub(crate) fn read_fixed8(&mut self) -> Result<Fixed8> {
         Ok(Fixed8::from_bits(self.read_i16()?))
     }
 
@@ -400,21 +460,28 @@ impl<'a> Reader<'a> {
     /// }
     /// ```
     pub fn read_tag(&mut self) -> Result<Tag<'a>> {
-        let (tag_code, length) = self.read_tag_code_and_length()?;
+        let (tag_code, tag_reader) = self.read_raw_tag()?;
 
         if let Some(code) = TagCode::from_u16(tag_code) {
-            self.read_tag_with_code(code, length)
+            tag_reader
+                .read_tag_with_code(code)
+                .map_err(|e| Error::swf_parse_error(tag_code, e))
         } else {
-            match self.read_slice(length) {
-                Ok(data) => Ok(Tag::Unknown { tag_code, data }),
-                Err(e) => Err(Error::from(e)),
-            }
+            let data = tag_reader.get_ref();
+            Ok(Tag::Unknown { tag_code, data })
         }
-        .map_err(|e| Error::swf_parse_error(tag_code, e))
     }
 
-    fn read_tag_with_code(&mut self, tag_code: TagCode, length: usize) -> Result<Tag<'a>> {
-        let mut tag_reader = Reader::new(self.read_slice(length)?, self.version);
+    fn read_raw_tag(&mut self) -> Result<(u16, Reader<'a>)> {
+        let (tag_code, length) = self.read_tag_code_and_length()?;
+        match self.read_slice(length) {
+            Ok(tag_data) => Ok((tag_code, Reader::new(tag_data, self.version))),
+            Err(e) => Err(Error::swf_parse_error(tag_code, e)),
+        }
+    }
+
+    fn read_tag_with_code(self, tag_code: TagCode) -> Result<Tag<'a>> {
+        let mut tag_reader = self;
         let tag = match tag_code {
             TagCode::End => Tag::End,
             TagCode::ShowFrame => Tag::ShowFrame,
@@ -481,11 +548,7 @@ impl<'a> Reader<'a> {
             }
             TagCode::EnableTelemetry => {
                 tag_reader.read_u16()?; // Reserved
-                let password_hash = if length > 2 {
-                    tag_reader.read_slice(32)?
-                } else {
-                    &[]
-                };
+                let password_hash = tag_reader.read_slice_to_end();
                 Tag::EnableTelemetry { password_hash }
             }
             TagCode::ImportAssets => {
@@ -497,7 +560,7 @@ impl<'a> Reader<'a> {
             }
             TagCode::ImportAssets2 => {
                 let import_assets = tag_reader.read_import_assets_2()?;
-                Tag::ImportAssets {
+                Tag::ImportAssets2 {
                     url: import_assets.0,
                     imports: import_assets.1,
                 }
@@ -597,11 +660,11 @@ impl<'a> Reader<'a> {
             TagCode::FileAttributes => Tag::FileAttributes(tag_reader.read_file_attributes()?),
 
             TagCode::Protect => {
-                Tag::Protect(if length > 0 {
+                Tag::Protect(if tag_reader.as_slice().is_empty() {
+                    None
+                } else {
                     tag_reader.read_u16()?; // TODO(Herschel): Two null bytes? Not specified in SWF19.
                     Some(tag_reader.read_str()?)
-                } else {
-                    None
                 })
             }
 
@@ -701,7 +764,7 @@ impl<'a> Reader<'a> {
         Ok(color_transform)
     }
 
-    fn read_matrix(&mut self) -> Result<Matrix> {
+    pub(crate) fn read_matrix(&mut self) -> Result<Matrix> {
         let mut bits = self.bits();
         let mut m = Matrix::IDENTITY;
         // Scale
@@ -723,7 +786,7 @@ impl<'a> Reader<'a> {
         Ok(m)
     }
 
-    fn read_language(&mut self) -> Result<Language> {
+    pub(crate) fn read_language(&mut self) -> Result<Language> {
         Language::from_u8(self.read_u8()?)
             .ok_or_else(|| Error::invalid_data("Invalid language code"))
     }
@@ -935,7 +998,7 @@ impl<'a> Reader<'a> {
 
     pub fn read_frame_label(&mut self) -> Result<FrameLabel<'a>> {
         let label = self.read_str()?;
-        let is_anchor = self.version >= 6 && self.read_u8().unwrap_or_default() != 0;
+        let is_anchor = self.read_u8().unwrap_or_default() != 0;
         Ok(FrameLabel { label, is_anchor })
     }
 
@@ -963,259 +1026,6 @@ impl<'a> Reader<'a> {
         Ok(DefineSceneAndFrameLabelData {
             scenes,
             frame_labels,
-        })
-    }
-
-    pub fn read_define_font_1(&mut self) -> Result<FontV1> {
-        let id = self.read_u16()?;
-        let num_glyphs = self.read_u16()? / 2;
-
-        for _ in 0..num_glyphs.saturating_sub(1) {
-            self.read_u16()?;
-        }
-
-        let mut glyphs = Vec::with_capacity(num_glyphs as usize);
-        for _ in 0..num_glyphs {
-            let mut glyph = vec![];
-            let num_bits = self.read_u8()?;
-            let mut shape_context = ShapeContext {
-                swf_version: self.version,
-                shape_version: 1,
-                num_fill_bits: num_bits >> 4,
-                num_line_bits: num_bits & 0b1111,
-            };
-            let mut bits = self.bits();
-            while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-                glyph.push(record);
-            }
-            glyphs.push(glyph);
-        }
-
-        Ok(FontV1 { id, glyphs })
-    }
-
-    pub fn read_define_font_2(&mut self, version: u8) -> Result<Font<'a>> {
-        Ok(self.read_define_font_2_with(version, true)?.0)
-    }
-
-    /// AQW build: DefineFont2/3 without parsing its glyphs' shapes: every glyph's
-    /// `shape_records` is empty, and the second value holds each glyph's shape data, in the
-    /// reader's data, to parse with [`Reader::read_glyph_shape`] when the glyph is needed.
-    pub fn read_define_font_2_without_shapes(
-        &mut self,
-        version: u8,
-    ) -> Result<(Font<'a>, Vec<&'a [u8]>)> {
-        self.read_define_font_2_with(version, false)
-    }
-
-    /// AQW build: a glyph's shape, from its data (see
-    /// [`Reader::read_define_font_2_without_shapes`]).
-    pub fn read_glyph_shape(data: &[u8], swf_version: u8) -> Result<Vec<ShapeRecord>> {
-        let mut reader = Reader::new(data, swf_version);
-        let num_bits = reader.read_u8()?;
-        let mut shape_context = ShapeContext {
-            swf_version,
-            shape_version: 1,
-            num_fill_bits: num_bits >> 4,
-            num_line_bits: num_bits & 0b1111,
-        };
-        let mut records = Vec::new();
-        let mut bits = reader.bits();
-        while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-            records.push(record);
-        }
-        // AQW build: see `read_define_shape`.
-        records.shrink_to_fit();
-        Ok(records)
-    }
-
-    fn read_define_font_2_with(
-        &mut self,
-        version: u8,
-        parse_shapes: bool,
-    ) -> Result<(Font<'a>, Vec<&'a [u8]>)> {
-        let mut shape_data = Vec::new();
-        let id = self.read_character_id()?;
-        let flags = FontFlag::from_bits_truncate(self.read_u8()?);
-        let language = self.read_language()?;
-        // SWF19 states that the font name should not have a terminating null byte,
-        // but it often does (depends on Flash IDE version?)
-        let name = self.read_str_with_len()?;
-
-        let num_glyphs = self.read_u16()? as usize;
-        let mut glyphs = vec![
-            Glyph {
-                shape_records: vec![],
-                code: 0,
-                advance: 0,
-                bounds: None,
-            };
-            num_glyphs
-        ];
-
-        // SWF19 p. 164 doesn't make it super clear: If there are no glyphs,
-        // then the following tables are omitted. But the table offset values
-        // may or may not be written... (depending on Flash IDE version that was used?)
-        if num_glyphs == 0 {
-            // Try to read the CodeTableOffset. It may or may not be present,
-            // so just dump any error.
-            if flags.contains(FontFlag::HAS_WIDE_OFFSETS) {
-                let _ = self.read_u32();
-            } else {
-                let _ = self.read_u16();
-            }
-        } else {
-            let offsets_ref = self.get_ref();
-
-            // OffsetTable
-            let offsets = (0..num_glyphs)
-                .map(|_| {
-                    if flags.contains(FontFlag::HAS_WIDE_OFFSETS) {
-                        self.read_u32()
-                    } else {
-                        self.read_u16().map(u32::from)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
-            // CodeTableOffset
-            let code_table_offset = if flags.contains(FontFlag::HAS_WIDE_OFFSETS) {
-                self.read_u32()?
-            } else {
-                self.read_u16()?.into()
-            };
-
-            // GlyphShapeTable
-            for (i, glyph) in glyphs.iter_mut().enumerate() {
-                if !parse_shapes {
-                    // AQW build: up to the next glyph's shape (or the code table), else to
-                    // the tag's end; the shape's end record stops the parse anyway.
-                    let start = (offsets[i] as usize).min(offsets_ref.len());
-                    let next = offsets.get(i + 1).copied().unwrap_or(code_table_offset) as usize;
-                    let end = if next >= start && next <= offsets_ref.len() {
-                        next
-                    } else {
-                        offsets_ref.len()
-                    };
-                    shape_data.push(&offsets_ref[start..end]);
-                    continue;
-                }
-                self.seek_absolute(offsets_ref, offsets[i] as usize);
-
-                let num_bits = self.read_u8()?;
-                let mut shape_context = ShapeContext {
-                    swf_version: self.version,
-                    shape_version: 1,
-                    num_fill_bits: num_bits >> 4,
-                    num_line_bits: num_bits & 0b1111,
-                };
-
-                let mut bits = self.bits();
-                while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-                    glyph.shape_records.push(record);
-                }
-                // AQW build: see `read_define_shape`.
-                glyph.shape_records.shrink_to_fit();
-            }
-
-            self.seek_absolute(offsets_ref, code_table_offset as usize);
-
-            // CodeTable
-            for glyph in &mut glyphs {
-                glyph.code = if flags.contains(FontFlag::HAS_WIDE_CODES) {
-                    self.read_u16()?
-                } else {
-                    self.read_u8()?.into()
-                };
-            }
-        }
-
-        // TODO: Is it possible to have a layout when there are no glyphs?
-        let layout = if flags.contains(FontFlag::HAS_LAYOUT) {
-            let ascent = self.read_u16()?;
-            let descent = self.read_u16()?;
-            let leading = self.read_i16()?;
-
-            for glyph in &mut glyphs {
-                glyph.advance = self.read_u16()?;
-            }
-
-            // Some older SWFs end the tag here, as this data isn't used until v7.
-            if !self.as_slice().is_empty() {
-                for glyph in &mut glyphs {
-                    glyph.bounds = Some(self.read_rectangle()?);
-                }
-            }
-
-            let kerning_records = if !self.as_slice().is_empty() {
-                let num_kerning_records = self.read_u16()? as usize;
-
-                let mut kerning_records = Vec::with_capacity(num_kerning_records);
-                for _ in 0..num_kerning_records {
-                    kerning_records
-                        .push(self.read_kerning_record(flags.contains(FontFlag::HAS_WIDE_CODES))?);
-                }
-                kerning_records
-            } else {
-                vec![]
-            };
-
-            Some(FontLayout {
-                ascent,
-                descent,
-                leading,
-                kerning: kerning_records,
-            })
-        } else {
-            None
-        };
-
-        Ok((
-            Font {
-                version,
-                id,
-                name,
-                language,
-                layout,
-                glyphs,
-                flags,
-            },
-            shape_data,
-        ))
-    }
-
-    pub fn read_define_font_4(&mut self) -> Result<Font4<'a>> {
-        let id = self.read_character_id()?;
-        let flags = self.read_u8()?;
-        let name = self.read_str()?;
-        let has_font_data = flags & 0b100 != 0;
-        let data = if has_font_data {
-            Some(self.read_slice_to_end())
-        } else {
-            None
-        };
-        Ok(Font4 {
-            id,
-            is_italic: flags & 0b10 != 0,
-            is_bold: flags & 0b1 != 0,
-            name,
-            data,
-        })
-    }
-
-    fn read_kerning_record(&mut self, has_wide_codes: bool) -> Result<KerningRecord> {
-        Ok(KerningRecord {
-            left_code: if has_wide_codes {
-                self.read_u16()?
-            } else {
-                self.read_u8()?.into()
-            },
-            right_code: if has_wide_codes {
-                self.read_u16()?
-            } else {
-                self.read_u8()?.into()
-            },
-            adjustment: Twips::new(self.read_i16()?.into()),
         })
     }
 
@@ -1288,296 +1098,6 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub fn read_define_morph_shape(&mut self, version: u8) -> Result<DefineMorphShape> {
-        let id = self.read_character_id()?;
-        let start_shape_bounds = self.read_rectangle()?;
-        let end_shape_bounds = self.read_rectangle()?;
-        let (start_edge_bounds, end_edge_bounds, flags) = if version >= 2 {
-            (
-                self.read_rectangle()?,
-                self.read_rectangle()?,
-                DefineMorphShapeFlag::from_bits_truncate(self.read_u8()?),
-            )
-        } else {
-            (
-                start_shape_bounds,
-                end_shape_bounds,
-                DefineMorphShapeFlag::HAS_NON_SCALING_STROKES,
-            )
-        };
-
-        self.read_u32()?; // Offset to EndEdges.
-
-        let num_fill_styles = match self.read_u8()? {
-            0xff => self.read_u16()? as usize,
-            n => n as usize,
-        };
-        let mut start_fill_styles = Vec::with_capacity(num_fill_styles);
-        let mut end_fill_styles = Vec::with_capacity(num_fill_styles);
-        for _ in 0..num_fill_styles {
-            let (start, end) = self.read_morph_fill_style()?;
-            start_fill_styles.push(start);
-            end_fill_styles.push(end);
-        }
-
-        let num_line_styles = match self.read_u8()? {
-            0xff => self.read_u16()? as usize,
-            n => n as usize,
-        };
-        let mut start_line_styles = Vec::with_capacity(num_line_styles);
-        let mut end_line_styles = Vec::with_capacity(num_line_styles);
-        for _ in 0..num_line_styles {
-            let (start, end) = self.read_morph_line_style(version)?;
-            start_line_styles.push(start);
-            end_line_styles.push(end);
-        }
-
-        // TODO(Herschel): Add read_shape
-        let swf_version = self.version;
-        let mut bits = self.bits();
-        let mut shape_context = ShapeContext {
-            swf_version,
-            shape_version: version,
-            num_fill_bits: bits.read_ubits_ct::<4>()? as u8,
-            num_line_bits: bits.read_ubits_ct::<4>()? as u8,
-        };
-        let mut start_shape = Vec::new();
-        while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-            start_shape.push(record);
-        }
-
-        let mut end_shape = Vec::new();
-        self.read_u8()?; // NumFillBits and NumLineBits are written as 0 for the end shape.
-        let mut shape_context = ShapeContext {
-            swf_version: self.version,
-            shape_version: version,
-            num_fill_bits: 0,
-            num_line_bits: 0,
-        };
-        let mut bits = self.bits();
-        while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-            end_shape.push(record);
-        }
-
-        Ok(DefineMorphShape {
-            id,
-            version,
-            flags,
-            start: MorphShape {
-                shape_bounds: start_shape_bounds,
-                edge_bounds: start_edge_bounds,
-                shape: start_shape,
-                fill_styles: start_fill_styles,
-                line_styles: start_line_styles,
-            },
-            end: MorphShape {
-                shape_bounds: end_shape_bounds,
-                edge_bounds: end_edge_bounds,
-                shape: end_shape,
-                fill_styles: end_fill_styles,
-                line_styles: end_line_styles,
-            },
-        })
-    }
-
-    fn read_morph_line_style(&mut self, shape_version: u8) -> Result<(LineStyle, LineStyle)> {
-        let start_width = Twips::new(self.read_u16()?.into());
-        let end_width = Twips::new(self.read_u16()?.into());
-        if shape_version < 2 {
-            let start_color = self.read_rgba()?;
-            let end_color = self.read_rgba()?;
-
-            Ok((
-                LineStyle::new()
-                    .with_width(start_width)
-                    .with_color(start_color),
-                LineStyle::new().with_width(end_width).with_color(end_color),
-            ))
-        } else {
-            // MorphLineStyle2 in DefineMorphShape2.
-            let mut flags = LineStyleFlag::from_bits_retain(self.read_u16()?);
-            // Verify valid cap and join styles.
-            if flags.contains(LineStyleFlag::JOIN_STYLE) {
-                log::warn!("Invalid line join style");
-                flags -= LineStyleFlag::JOIN_STYLE;
-            }
-            if flags.contains(LineStyleFlag::START_CAP_STYLE) {
-                log::warn!("Invalid line start cap style");
-                flags -= LineStyleFlag::START_CAP_STYLE;
-            }
-            if flags.contains(LineStyleFlag::END_CAP_STYLE) {
-                log::warn!("Invalid line end cap style");
-                flags -= LineStyleFlag::END_CAP_STYLE;
-            }
-            let miter_limit = if flags & LineStyleFlag::JOIN_STYLE == LineStyleFlag::MITER {
-                self.read_fixed8()?
-            } else {
-                Fixed8::ZERO
-            };
-            let (start_fill_style, end_fill_style) = if flags.contains(LineStyleFlag::HAS_FILL) {
-                let (start, end) = self.read_morph_fill_style()?;
-                (start, end)
-            } else {
-                (
-                    FillStyle::Color(self.read_rgba()?),
-                    FillStyle::Color(self.read_rgba()?),
-                )
-            };
-            Ok((
-                LineStyle {
-                    width: start_width,
-                    fill_style: start_fill_style,
-                    flags,
-                    miter_limit,
-                },
-                LineStyle {
-                    width: end_width,
-                    fill_style: end_fill_style,
-                    flags,
-                    miter_limit,
-                },
-            ))
-        }
-    }
-
-    fn read_morph_fill_style(&mut self) -> Result<(FillStyle, FillStyle)> {
-        let fill_style_type = self.read_u8()?;
-        let fill_style = match fill_style_type {
-            0x00 => {
-                let start_color = self.read_rgba()?;
-                let end_color = self.read_rgba()?;
-                (FillStyle::Color(start_color), FillStyle::Color(end_color))
-            }
-
-            0x10 => {
-                let (start_gradient, end_gradient) = self.read_morph_gradient()?;
-                (
-                    FillStyle::LinearGradient(start_gradient),
-                    FillStyle::LinearGradient(end_gradient),
-                )
-            }
-
-            0x12 => {
-                let (start_gradient, end_gradient) = self.read_morph_gradient()?;
-                (
-                    FillStyle::RadialGradient(start_gradient),
-                    FillStyle::RadialGradient(end_gradient),
-                )
-            }
-
-            0x13 => {
-                // SWF19 says focal gradients are only allowed in SWFv8+ and DefineMorphShapeShape2,
-                // but it works even in earlier tags (#2730).
-                // TODO(Herschel): How is focal_point stored?
-                let (start_gradient, end_gradient) = self.read_morph_gradient()?;
-                let start_focal_point = self.read_fixed8()?;
-                let end_focal_point = self.read_fixed8()?;
-                (
-                    FillStyle::FocalGradient {
-                        gradient: start_gradient,
-                        focal_point: start_focal_point,
-                    },
-                    FillStyle::FocalGradient {
-                        gradient: end_gradient,
-                        focal_point: end_focal_point,
-                    },
-                )
-            }
-
-            0x40..=0x43 => {
-                let id = self.read_character_id()?;
-                (
-                    FillStyle::Bitmap {
-                        id,
-                        matrix: self.read_matrix()?,
-                        is_smoothed: (fill_style_type & 0b10) == 0,
-                        is_repeating: (fill_style_type & 0b01) == 0,
-                    },
-                    FillStyle::Bitmap {
-                        id,
-                        matrix: self.read_matrix()?,
-                        is_smoothed: (fill_style_type & 0b10) == 0,
-                        is_repeating: (fill_style_type & 0b01) == 0,
-                    },
-                )
-            }
-
-            _ => return Err(Error::invalid_data("Invalid fill style.")),
-        };
-        Ok(fill_style)
-    }
-
-    fn read_morph_gradient(&mut self) -> Result<(Gradient, Gradient)> {
-        let start_matrix = self.read_matrix()?;
-        let end_matrix = self.read_matrix()?;
-        let (num_records, spread, interpolation) = self.read_gradient_flags()?;
-        let mut start_records = Vec::with_capacity(num_records);
-        let mut end_records = Vec::with_capacity(num_records);
-        for _ in 0..num_records {
-            start_records.push(GradientRecord {
-                ratio: self.read_u8()?,
-                color: self.read_rgba()?,
-            });
-            end_records.push(GradientRecord {
-                ratio: self.read_u8()?,
-                color: self.read_rgba()?,
-            });
-        }
-        Ok((
-            Gradient {
-                matrix: start_matrix,
-                spread,
-                interpolation,
-                records: start_records,
-            },
-            Gradient {
-                matrix: end_matrix,
-                spread,
-                interpolation,
-                records: end_records,
-            },
-        ))
-    }
-
-    pub fn read_define_shape(&mut self, version: u8) -> Result<Shape> {
-        let id = self.read_u16()?;
-        let shape_bounds = self.read_rectangle()?;
-        let (edge_bounds, flags) = if version >= 4 {
-            (
-                self.read_rectangle()?,
-                ShapeFlag::from_bits_truncate(self.read_u8()?),
-            )
-        } else {
-            (shape_bounds, ShapeFlag::HAS_NON_SCALING_STROKES)
-        };
-
-        let (styles, num_fill_bits, num_line_bits) = self.read_shape_styles(version)?;
-        let mut records = Vec::new();
-        let mut shape_context = ShapeContext {
-            swf_version: self.version,
-            shape_version: version,
-            num_fill_bits,
-            num_line_bits,
-        };
-        let mut bits = self.bits();
-        while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-            records.push(record);
-        }
-        // AQW build: the vector doubles as it grows, so it held up to twice the records (a
-        // quarter of the parsed shapes' memory on average, kept as long as the shape is).
-        records.shrink_to_fit();
-
-        Ok(Shape {
-            version,
-            id,
-            shape_bounds,
-            edge_bounds,
-            flags,
-            styles,
-            shape: records,
-        })
-    }
-
     pub fn read_define_sound(&mut self) -> Result<Sound<'a>> {
         let id = self.read_u16()?;
         let format = self.read_sound_format()?;
@@ -1611,271 +1131,6 @@ impl<'a> Reader<'a> {
             num_samples_per_block,
             latency_seek,
         })
-    }
-
-    fn read_shape_styles(&mut self, shape_version: u8) -> Result<(ShapeStyles, u8, u8)> {
-        let num_fill_styles = match self.read_u8()? {
-            0xff if shape_version >= 2 => self.read_u16()? as usize,
-            n => n as usize,
-        };
-        let mut fill_styles = Vec::with_capacity(num_fill_styles);
-        for _ in 0..num_fill_styles {
-            fill_styles.push(self.read_fill_style(shape_version)?);
-        }
-
-        let num_line_styles = match self.read_u8()? {
-            // TODO: is this true for linestyles too? SWF19 says not.
-            0xff if shape_version >= 2 => self.read_u16()? as usize,
-            n => n as usize,
-        };
-        let mut line_styles = Vec::with_capacity(num_line_styles);
-        for _ in 0..num_line_styles {
-            line_styles.push(self.read_line_style(shape_version)?);
-        }
-
-        let num_bits = self.read_u8()?;
-        Ok((
-            ShapeStyles {
-                fill_styles,
-                line_styles,
-            },
-            num_bits >> 4,
-            num_bits & 0b1111,
-        ))
-    }
-
-    fn read_fill_style(&mut self, shape_version: u8) -> Result<FillStyle> {
-        let fill_style_type = self.read_u8()?;
-        let fill_style = match fill_style_type {
-            0x00 => {
-                let color = if shape_version >= 3 {
-                    self.read_rgba()?
-                } else {
-                    self.read_rgb()?
-                };
-                FillStyle::Color(color)
-            }
-
-            0x10 => {
-                if let Some(gradient) = self.read_gradient(shape_version)? {
-                    FillStyle::LinearGradient(gradient)
-                } else {
-                    FillStyle::Color(Color::BLACK)
-                }
-            }
-
-            0x12 => {
-                if let Some(gradient) = self.read_gradient(shape_version)? {
-                    FillStyle::RadialGradient(gradient)
-                } else {
-                    FillStyle::Color(Color::BLACK)
-                }
-            }
-
-            0x13 => {
-                // SWF19 says focal gradients are only allowed in SWFv8+ and DefineShape4,
-                // but it works even in earlier tags (#2730).
-                let gradient = self.read_gradient(shape_version)?;
-                let focal_point = self.read_fixed8()?;
-                if let Some(gradient) = gradient {
-                    FillStyle::FocalGradient {
-                        gradient,
-                        focal_point,
-                    }
-                } else {
-                    FillStyle::Color(Color::BLACK)
-                }
-            }
-
-            0x40..=0x43 => FillStyle::Bitmap {
-                id: self.read_u16()?,
-                matrix: self.read_matrix()?,
-                // Bitmap smoothing only occurs in SWF version 8+.
-                is_smoothed: self.version >= 8 && (fill_style_type & 0b10) == 0,
-                is_repeating: (fill_style_type & 0b01) == 0,
-            },
-
-            _ => return Err(Error::invalid_data("Invalid fill style.")),
-        };
-        Ok(fill_style)
-    }
-
-    fn read_line_style(&mut self, shape_version: u8) -> Result<LineStyle> {
-        let width = Twips::new(self.read_u16()?.into());
-        if shape_version < 4 {
-            // LineStyle1
-            let color = if shape_version >= 3 {
-                self.read_rgba()?
-            } else {
-                self.read_rgb()?
-            };
-            Ok(LineStyle::new().with_width(width).with_color(color))
-        } else {
-            // LineStyle2 in DefineShape4
-            let mut flags = LineStyleFlag::from_bits_retain(self.read_u16()?);
-            // Verify valid cap and join styles.
-            if flags.contains(LineStyleFlag::JOIN_STYLE) {
-                log::warn!("Invalid line join style");
-                flags -= LineStyleFlag::JOIN_STYLE;
-            }
-            if flags.contains(LineStyleFlag::START_CAP_STYLE) {
-                log::warn!("Invalid line start cap style");
-                flags -= LineStyleFlag::START_CAP_STYLE;
-            }
-            if flags.contains(LineStyleFlag::END_CAP_STYLE) {
-                log::warn!("Invalid line end cap style");
-                flags -= LineStyleFlag::END_CAP_STYLE;
-            }
-            let miter_limit = if flags & LineStyleFlag::JOIN_STYLE == LineStyleFlag::MITER {
-                self.read_fixed8()?
-            } else {
-                Fixed8::ZERO
-            };
-
-            let fill_style = if flags.contains(LineStyleFlag::HAS_FILL) {
-                self.read_fill_style(shape_version)?
-            } else {
-                FillStyle::Color(self.read_rgba()?)
-            };
-            Ok(LineStyle {
-                width,
-                fill_style,
-                flags,
-                miter_limit,
-            })
-        }
-    }
-
-    fn read_gradient(&mut self, shape_version: u8) -> Result<Option<Gradient>> {
-        let matrix = self.read_matrix()?;
-        let (num_records, spread, interpolation) = self.read_gradient_flags()?;
-
-        // this can happen in some malformed SWFs (#4499, #4414, #3365)
-        if num_records == 0 {
-            return Ok(None);
-        }
-
-        let mut records = Vec::with_capacity(num_records);
-        for _ in 0..num_records {
-            records.push(GradientRecord {
-                ratio: self.read_u8()?,
-                color: if shape_version >= 3 {
-                    self.read_rgba()?
-                } else {
-                    self.read_rgb()?
-                },
-            });
-        }
-        Ok(Some(Gradient {
-            matrix,
-            spread,
-            interpolation,
-            records,
-        }))
-    }
-
-    fn read_gradient_flags(&mut self) -> Result<(usize, GradientSpread, GradientInterpolation)> {
-        let flags = self.read_u8()?;
-        let spread = GradientSpread::from_u8((flags >> 6) & 0b11)
-            .ok_or_else(|| Error::invalid_data("Invalid gradient spread mode"))?;
-        let interpolation = GradientInterpolation::from_u8((flags >> 4) & 0b11)
-            .ok_or_else(|| Error::invalid_data("Invalid gradient interpolation mode"))?;
-        let num_records: usize = (flags & 0b1111).into();
-        Ok((num_records, spread, interpolation))
-    }
-
-    fn read_shape_record(
-        bits: &mut BitReader<'_, '_>,
-        context: &mut ShapeContext,
-    ) -> Result<Option<ShapeRecord>> {
-        let is_edge_record = bits.read_bit()?;
-        let shape_record = if is_edge_record {
-            let is_straight_edge = bits.read_bit()?;
-            let num_bits = bits.read_ubits_ct::<4>()? + 2;
-            if is_straight_edge {
-                // StraightEdge
-                let is_axis_aligned = !bits.read_bit()?;
-                let is_vertical = is_axis_aligned && bits.read_bit()?;
-                let delta_x = if !is_axis_aligned || !is_vertical {
-                    bits.read_sbits_twips(num_bits)?
-                } else {
-                    Twips::ZERO
-                };
-                let delta_y = if !is_axis_aligned || is_vertical {
-                    bits.read_sbits_twips(num_bits)?
-                } else {
-                    Twips::ZERO
-                };
-                Some(ShapeRecord::StraightEdge {
-                    delta: PointDelta::new(delta_x, delta_y),
-                })
-            } else {
-                // CurvedEdge
-                let control_delta_x = bits.read_sbits_twips(num_bits)?;
-                let control_delta_y = bits.read_sbits_twips(num_bits)?;
-                let anchor_delta_x = bits.read_sbits_twips(num_bits)?;
-                let anchor_delta_y = bits.read_sbits_twips(num_bits)?;
-                Some(ShapeRecord::CurvedEdge {
-                    control_delta: PointDelta::new(control_delta_x, control_delta_y),
-                    anchor_delta: PointDelta::new(anchor_delta_x, anchor_delta_y),
-                })
-            }
-        } else {
-            let flags = ShapeRecordFlag::from_bits_truncate(bits.read_ubits_ct::<5>()? as u8);
-            if !flags.is_empty() {
-                // StyleChange
-                let num_fill_bits = context.num_fill_bits as u32;
-                let num_line_bits = context.num_line_bits as u32;
-                let move_to = if flags.contains(ShapeRecordFlag::MOVE_TO) {
-                    let num_bits = bits.read_ubits_ct::<5>()?;
-                    let move_x = bits.read_sbits_twips(num_bits)?;
-                    let move_y = bits.read_sbits_twips(num_bits)?;
-                    Some(Point::new(move_x, move_y))
-                } else {
-                    None
-                };
-                let fill_style_0 = if flags.contains(ShapeRecordFlag::FILL_STYLE_0) {
-                    Some(bits.read_ubits(num_fill_bits)?)
-                } else {
-                    None
-                };
-                let fill_style_1 = if flags.contains(ShapeRecordFlag::FILL_STYLE_1) {
-                    Some(bits.read_ubits(num_fill_bits)?)
-                } else {
-                    None
-                };
-                let line_style = if flags.contains(ShapeRecordFlag::LINE_STYLE) {
-                    Some(bits.read_ubits(num_line_bits)?)
-                } else {
-                    None
-                };
-                // The spec says that StyleChangeRecord can only occur in DefineShape2+,
-                // but SWFs in the wild exist with them in DefineShape1 (generated by third party tools),
-                // and these run correctly in the Flash Player.
-                let new_styles = if flags.contains(ShapeRecordFlag::NEW_STYLES) {
-                    let mut reader = Reader::new(bits.reader(), context.swf_version);
-                    let (new_styles, num_fill_bits, num_line_bits) =
-                        reader.read_shape_styles(context.shape_version)?;
-                    *bits.reader() = reader.input;
-                    context.num_fill_bits = num_fill_bits;
-                    context.num_line_bits = num_line_bits;
-                    Some(new_styles)
-                } else {
-                    None
-                };
-                Some(ShapeRecord::StyleChange(Box::new(StyleChangeData {
-                    move_to,
-                    fill_style_0,
-                    fill_style_1,
-                    line_style,
-                    new_styles,
-                })))
-            } else {
-                // EndShapeRecord
-                None
-            }
-        };
-        Ok(shape_record)
     }
 
     pub fn read_define_sprite(&mut self) -> Result<Sprite<'a>> {
@@ -2364,6 +1619,10 @@ impl<'a> Reader<'a> {
         let num_glyph_bits = self.read_u8()?;
         let num_advance_bits = self.read_u8()?;
 
+        if num_glyph_bits as u32 > u32::BITS || num_advance_bits as u32 > i32::BITS {
+            return Err(Error::invalid_data("invalid glyph/advance bit width"));
+        }
+
         let mut records = vec![];
         while let Some(record) = self.read_text_record(num_glyph_bits, num_advance_bits, version)? {
             records.push(record);
@@ -2575,7 +1834,10 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub fn read_define_bits_lossless(&mut self, version: u8) -> Result<DefineBitsLossless<'a>> {
+    pub fn read_define_bits_lossless(
+        &mut self,
+        version: u8,
+    ) -> Result<DefineBitsLossless<&'a [u8]>> {
         let id = self.read_character_id()?;
         let format = self.read_u8()?;
         let width = self.read_u16()?;
@@ -2592,14 +1854,13 @@ impl<'a> Reader<'a> {
             5 => BitmapFormat::Rgb32,
             _ => return Err(Error::invalid_data("Invalid bitmap format.")),
         };
-        let data = self.read_slice_to_end();
         Ok(DefineBitsLossless {
             version,
             id,
             format,
             width,
             height,
-            data: Cow::Borrowed(data),
+            data: self.read_slice_to_end(),
         })
     }
 
@@ -3007,113 +2268,6 @@ pub mod tests {
             let mut reader = Reader::new(buf.as_bytes(), 1);
             assert_eq!(reader.read_str().unwrap(), "12🤖12");
         }
-    }
-
-    #[test]
-    fn read_shape_styles() {}
-
-    #[test]
-    fn read_fill_style() {
-        let read = |buf: &[u8], shape_version| reader(buf).read_fill_style(shape_version).unwrap();
-
-        let fill_style = FillStyle::Color(Color {
-            r: 255,
-            g: 0,
-            b: 0,
-            a: 255,
-        });
-        assert_eq!(read(&[0, 255, 0, 0], 1), fill_style);
-
-        // DefineShape3 and 4 read RGBA colors.
-        let fill_style = FillStyle::Color(Color {
-            r: 255,
-            g: 0,
-            b: 0,
-            a: 50,
-        });
-        assert_eq!(read(&[0, 255, 0, 0, 50], 3), fill_style);
-
-        let fill_style = FillStyle::Bitmap {
-            id: 20,
-            matrix: Matrix::IDENTITY,
-            is_smoothed: false,
-            is_repeating: true,
-        };
-        assert_eq!(
-            read(&[0x42, 20, 0, 0b00_00001_0, 0b0_0000000], 3),
-            fill_style
-        );
-
-        let mut matrix = Matrix::IDENTITY;
-        matrix.tx = Twips::ONE_PX;
-        let fill_style = FillStyle::Bitmap {
-            id: 33,
-            matrix,
-            is_smoothed: false,
-            is_repeating: false,
-        };
-        assert_eq!(
-            read(&[0x43, 33, 0, 0b00_00110_0, 0b10100_000, 0b000_00000], 3),
-            fill_style
-        );
-    }
-
-    #[test]
-    fn read_line_style() {
-        // DefineShape1 and 2 read RGB colors.
-        let line_style = LineStyle::new()
-            .with_width(Twips::ZERO)
-            .with_color(Color::from_rgba(0xffff0000));
-        assert_eq!(
-            reader(&[0, 0, 255, 0, 0]).read_line_style(2).unwrap(),
-            line_style
-        );
-
-        // DefineShape3 and 4 read RGBA colors.
-        // let line_style = LineStyle { width: 3, color: Color { r: 1, g: 2, b: 3, a: 10 } };
-        //assert_eq!(reader(&[3, 0, 1, 2, 3, 10]).read_line_style(3).unwrap(), line_style);
-
-        // TODO: Read LineStyle2 from DefineShape4.
-    }
-
-    #[test]
-    fn read_gradient() {
-        // TODO
-    }
-
-    #[test]
-    fn read_shape_record() {
-        let read = |buf: &[u8]| {
-            let mut reader = reader(buf);
-            let mut context = ShapeContext {
-                swf_version: reader.version,
-                shape_version: 2,
-                num_fill_bits: 1,
-                num_line_bits: 1,
-            };
-            let mut bits = reader.bits();
-            Reader::read_shape_record(&mut bits, &mut context)
-                .unwrap()
-                .unwrap()
-        };
-
-        let shape_record = ShapeRecord::StraightEdge {
-            delta: PointDelta::from_pixels(1.0, 1.0),
-        };
-        assert_eq!(
-            read(&[0b11_0100_1_0, 0b1010_0010, 0b100_00000]),
-            shape_record
-        );
-
-        let shape_record = ShapeRecord::StraightEdge {
-            delta: PointDelta::from_pixels(0.0, -1.0),
-        };
-        assert_eq!(read(&[0b11_0100_0_1, 0b101100_00]), shape_record);
-
-        let shape_record = ShapeRecord::StraightEdge {
-            delta: PointDelta::from_pixels(-1.5, 0.0),
-        };
-        assert_eq!(read(&[0b11_0100_0_0, 0b100010_00]), shape_record);
     }
 
     #[test]

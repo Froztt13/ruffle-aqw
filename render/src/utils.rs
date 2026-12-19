@@ -4,6 +4,17 @@ use png::DecodingError;
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use swf::Color;
+use zune_jpeg::{
+    JpegDecoder,
+    zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+};
+
+// JPEG markers
+const SOF0: u8 = 0xC0; // Start of frame
+const RST0: u8 = 0xD0; // Restart (we shouldn't see this before SOS, but just in case)
+const RST7: u8 = 0xD7;
+const SOI: u8 = 0xD8; // Start of image
+const EOI: u8 = 0xD9; // End of image
 
 /// The format of image data in a DefineBitsJpeg2/3 tag.
 /// Generally this will be JPEG, but according to SWF19, these tags can also contain PNG and GIF data.
@@ -35,14 +46,25 @@ pub fn determine_jpeg_tag_format(data: &[u8]) -> JpegTagFormat {
 pub fn decode_define_bits_jpeg(
     data: &[u8],
     alpha_data: Option<&[u8]>,
+    jpeg_tables: Option<&[u8]>,
 ) -> Result<Bitmap<'static>, Error> {
     let format = determine_jpeg_tag_format(data);
-    if format != JpegTagFormat::Jpeg && alpha_data.is_some() {
-        // Only DefineBitsJPEG3 with true JPEG data should have separate alpha data.
-        tracing::warn!("DefineBitsJPEG contains non-JPEG data with alpha; probably incorrect")
+    if format != JpegTagFormat::Jpeg {
+        if alpha_data.is_some() {
+            // Only DefineBitsJPEG3 with true JPEG data should have separate alpha data.
+            tracing::warn!("DefineBitsJPEG contains non-JPEG data with alpha; probably incorrect");
+        }
+
+        if jpeg_tables.is_some() {
+            // Only DefineBits (which can only hold JPEG data) should have separate JPEG tables.
+            tracing::warn!(
+                "DefineBitsJPEG contains non-JPEG data with separate JPEG tables; probably incorrect"
+            );
+        }
     }
+
     match format {
-        JpegTagFormat::Jpeg => decode_jpeg(data, alpha_data),
+        JpegTagFormat::Jpeg => decode_jpeg(data, alpha_data, jpeg_tables),
         JpegTagFormat::JpegXr => decode_jpegxr(data),
         JpegTagFormat::Png => decode_png(data),
         JpegTagFormat::Gif => decode_gif(data),
@@ -54,7 +76,7 @@ pub fn decode_define_bits_jpeg_dimensions(data: &[u8]) -> Result<(u32, u32), Err
     let format = determine_jpeg_tag_format(data);
     match format {
         JpegTagFormat::Jpeg => decode_jpeg_dimensions(data).map(|(w, h)| (w.into(), h.into())),
-        JpegTagFormat::JpegXr => decode_jpegxr_dimensions(data).map(|(w, h)| (w.into(), h.into())),
+        JpegTagFormat::JpegXr => decode_jpegxr_dimensions(data),
         JpegTagFormat::Png => decode_png_dimensions(data),
         JpegTagFormat::Gif => decode_gif_dimensions(data).map(|(w, h)| (w.into(), h.into())),
         JpegTagFormat::Unknown => Err(Error::UnknownType),
@@ -63,15 +85,17 @@ pub fn decode_define_bits_jpeg_dimensions(data: &[u8]) -> Result<(u32, u32), Err
 
 /// Glues the JPEG encoding tables from a JPEGTables SWF tag to the JPEG data
 /// in a DefineBits tag, producing complete JPEG data suitable for a decoder.
-pub fn glue_tables_to_jpeg<'a>(
-    jpeg_data: &'a [u8],
-    jpeg_tables: Option<&'a [u8]>,
-) -> Cow<'a, [u8]> {
+fn glue_tables_to_jpeg<'a>(jpeg_data: &'a [u8], jpeg_tables: Option<&'a [u8]>) -> Cow<'a, [u8]> {
     if let Some(jpeg_tables) = jpeg_tables
         && jpeg_tables.len() >= 2
     {
+        // The tables usually end with an EOI marker, which must not end up in
+        // the middle of the glued JPEG.
+        let jpeg_tables = jpeg_tables
+            .strip_suffix(&[0xFF, EOI])
+            .unwrap_or(jpeg_tables);
         let mut full_jpeg = Vec::with_capacity(jpeg_tables.len() + jpeg_data.len());
-        full_jpeg.extend_from_slice(&jpeg_tables[..jpeg_tables.len() - 2]);
+        full_jpeg.extend_from_slice(jpeg_tables);
         if jpeg_data.len() >= 2 {
             full_jpeg.extend_from_slice(&jpeg_data[2..]);
         }
@@ -85,7 +109,7 @@ pub fn glue_tables_to_jpeg<'a>(
 
 /// Removes potential invalid JPEG data from SWF DefineBitsJPEG tags.
 /// These bytes need to be removed for the JPEG to decode properly.
-pub fn remove_invalid_jpeg_data(data: &[u8]) -> Cow<'_, [u8]> {
+fn remove_invalid_jpeg_data(data: &[u8]) -> Cow<'_, [u8]> {
     // SWF19 errata p.138:
     // "Before version 8 of the SWF file format, SWF files could contain an erroneous header of 0xFF, 0xD9, 0xFF, 0xD8
     // before the JPEG SOI marker."
@@ -99,14 +123,7 @@ pub fn remove_invalid_jpeg_data(data: &[u8]) -> Cow<'_, [u8]> {
     // v9 SWF can contain one of these malformed JPEGs and display correctly).
     // See https://github.com/ruffle-rs/ruffle/issues/8775 for various examples.
 
-    // JPEG markers
-    const SOF0: u8 = 0xC0; // Start of frame
-    const RST0: u8 = 0xD0; // Restart (we shouldn't see this before SOS, but just in case)
-    const RST7: u8 = 0xD7;
-    const SOI: u8 = 0xD8; // Start of image
-    const EOI: u8 = 0xD9; // End of image
-
-    let mut data: Cow<[u8]> = if let Some(stripped) = data.strip_prefix(&[0xFF, EOI, 0xFF, SOI]) {
+    if let Some(stripped) = data.strip_prefix(&[0xFF, EOI, 0xFF, SOI]) {
         // Common case: usually the sequence is at the beginning as the spec says, so adjust the slice to avoid a copy.
         stripped.into()
     } else {
@@ -146,22 +163,12 @@ pub fn remove_invalid_jpeg_data(data: &[u8]) -> Cow<'_, [u8]> {
             jpeg_data = jpeg_data.get(payload_len + 2..).unwrap_or_default();
             pos += payload_len + 2;
         }
-    };
-
-    // Some JPEGs are missing the final EOI marker (JPEG optimizers truncate it?)
-    // Flash and most image decoders will still display these images, but jpeg-decoder errors.
-    // Glue on an EOI marker if its not already there and hope for the best.
-    if !data.ends_with(&[0xFF, EOI]) {
-        tracing::warn!("JPEG is missing EOI marker and may not decode properly");
-        data.to_mut().extend_from_slice(&[0xFF, EOI]);
     }
-
-    data
 }
 
 /// Some SWFs report unreasonable bitmap dimensions (#1191).
 /// Fail before decoding such bitmaps to avoid panics.
-fn validate_size(width: u16, height: u16) -> Result<(), Error> {
+fn validate_size(width: u32, height: u32) -> Result<(), Error> {
     const INVALID_SIZE: usize = 0x8000000; // 128MB
 
     let size = (width as usize).saturating_mul(height as usize);
@@ -171,55 +178,44 @@ fn validate_size(width: u16, height: u16) -> Result<(), Error> {
     Ok(())
 }
 
-fn decode_jpeg_dimensions(jpeg_data: &[u8]) -> Result<(u16, u16), Error> {
-    let jpeg_data = remove_invalid_jpeg_data(jpeg_data);
+type ZuneJpegDecoder<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
 
-    let mut decoder = jpeg_decoder::Decoder::new(&jpeg_data[..]);
-    decoder.read_info()?;
-    let metadata = decoder
+/// Reads the headers of a JPEG, failing if it's too large. The decoder decodes to RGB.
+fn read_jpeg_headers(jpeg_data: &[u8]) -> Result<(ZuneJpegDecoder<'_>, u16, u16), Error> {
+    // zune-jpeg rejects images larger than 16384 pixels, leave that to `validate_size`.
+    let options = DecoderOptions::default()
+        .set_max_width(u16::MAX.into())
+        .set_max_height(u16::MAX.into())
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg_data), options);
+    decoder.decode_headers()?;
+
+    let info = decoder
         .info()
-        .expect("info() should always return Some if read_info returned Ok");
-    validate_size(metadata.width, metadata.height)?;
-    Ok((metadata.width, metadata.height))
+        .expect("info() should always return Some if decode_headers returned Ok");
+    validate_size(info.width.into(), info.height.into())?;
+
+    Ok((decoder, info.width, info.height))
 }
 
-/// Decodes a JPEG with optional alpha data.
-/// The decoded bitmap will have pre-multiplied alpha.
-fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'static>, Error> {
+fn decode_jpeg_dimensions(jpeg_data: &[u8]) -> Result<(u16, u16), Error> {
     let jpeg_data = remove_invalid_jpeg_data(jpeg_data);
+    let (_, width, height) = read_jpeg_headers(&jpeg_data)?;
 
-    let mut decoder = jpeg_decoder::Decoder::new(&jpeg_data[..]);
-    decoder.read_info()?;
-    let metadata = decoder
-        .info()
-        .expect("info() should always return Some if read_info returned Ok");
-    validate_size(metadata.width, metadata.height)?;
+    Ok((width, height))
+}
+
+/// Decodes a JPEG with optional alpha data and optional external tables.
+/// The decoded bitmap will have pre-multiplied alpha.
+fn decode_jpeg(
+    jpeg_data: &[u8],
+    alpha_data: Option<&[u8]>,
+    jpeg_tables: Option<&[u8]>,
+) -> Result<Bitmap<'static>, Error> {
+    let jpeg_data = glue_tables_to_jpeg(jpeg_data, jpeg_tables);
+    let jpeg_data = remove_invalid_jpeg_data(&jpeg_data);
+    let (mut decoder, width, height) = read_jpeg_headers(&jpeg_data)?;
     let decoded_data = decoder.decode()?;
-
-    let decoded_data = match metadata.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => decoded_data,
-        jpeg_decoder::PixelFormat::CMYK32 => decoded_data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|cmyk| {
-                let c = 255 - u16::from(cmyk[0]);
-                let m = 255 - u16::from(cmyk[1]);
-                let y = 255 - u16::from(cmyk[2]);
-                let k = 255 - u16::from(cmyk[3]);
-
-                let r = c * k / 255;
-                let g = m * k / 255;
-                let b = y * k / 255;
-                [r as u8, g as u8, b as u8]
-            })
-            .collect(),
-        jpeg_decoder::PixelFormat::L8 => decoded_data.iter().flat_map(|&c| [c, c, c]).collect(),
-        jpeg_decoder::PixelFormat::L16 => {
-            tracing::warn!("Unimplemented L16 JPEG pixel format");
-            decoded_data
-        }
-    };
 
     // Decompress the alpha data (DEFLATE compression).
     if let Some(alpha_data) = alpha_data {
@@ -243,9 +239,10 @@ fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'st
                     [r, g, b, a]
                 })
                 .collect();
+
             return Ok(Bitmap::new(
-                metadata.width.into(),
-                metadata.height.into(),
+                width.into(),
+                height.into(),
                 BitmapFormat::Rgba,
                 rgba,
             ));
@@ -257,8 +254,8 @@ fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'st
 
     // No alpha.
     Ok(Bitmap::new(
-        metadata.width.into(),
-        metadata.height.into(),
+        width.into(),
+        height.into(),
         BitmapFormat::Rgb,
         decoded_data,
     ))
@@ -268,10 +265,12 @@ fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'st
 /// DefineBitsLossless is Zlib encoded pixel data (similar to PNG), possibly
 /// palletized.
 pub fn decode_define_bits_lossless(
-    swf_tag: &swf::DefineBitsLossless,
+    swf_tag: &swf::DefineBitsLossless<impl AsRef<[u8]>>,
 ) -> Result<Bitmap<'static>, Error> {
+    validate_size(swf_tag.width.into(), swf_tag.height.into())?;
+
     // Decompress the image data (DEFLATE compression).
-    let mut decoded_data = decompress_zlib(&swf_tag.data)?;
+    let mut decoded_data = decompress_zlib(swf_tag.data.as_ref())?;
 
     let has_alpha = swf_tag.version == 2;
 
@@ -279,7 +278,6 @@ pub fn decode_define_bits_lossless(
     let out_data = match swf_tag.format {
         swf::BitmapFormat::Rgb15 => {
             let padded_width = (swf_tag.width + 0b1) & !0b1;
-            validate_size(swf_tag.width, swf_tag.height)?;
             let mut out_data =
                 Vec::with_capacity(swf_tag.width as usize * swf_tag.height as usize * 4);
             let mut i = 0;
@@ -331,7 +329,6 @@ pub fn decode_define_bits_lossless(
                 i += if has_alpha { 4 } else { 3 };
             }
 
-            validate_size(swf_tag.width, swf_tag.height)?;
             let mut out_data =
                 Vec::with_capacity(swf_tag.width as usize * swf_tag.height as usize * 4);
             for _ in 0..swf_tag.height {
@@ -381,6 +378,7 @@ fn decode_png(data: &[u8]) -> Result<Bitmap<'static>, Error> {
     // Ideally we'd want to normalize to 8-bit RGB only, but seems like the `png` crate provides no such a feature.
     decoder.set_transformations(Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
+    validate_size(reader.info().width, reader.info().height)?;
 
     let mut data = vec![0; reader.output_buffer_size().ok_or(Error::TooLarge)?];
     let info = match reader.next_frame(&mut data) {
@@ -469,14 +467,14 @@ fn decode_gif(data: &[u8]) -> Result<Bitmap<'static>, Error> {
 fn decode_jpegxr(data: &[u8]) -> Result<Bitmap<'static>, Error> {
     // TODO: Could this be unified with 'core/src/avm2/globals/flash/display3D/textures/atf_jpegxr'?
 
+    // The dimensions must be validated before decoding: jxrlib computes its intermediate
+    // buffer size in 32-bit arithmetic, which wraps for large header-declared dimensions.
+    let (jpeg_width, jpeg_height) = decode_jpegxr_dimensions(data)?;
+
     let mut decoder =
         jpegxr::ImageDecode::with_reader(Cursor::new(data)).map_err(Error::InvalidJpegXr)?;
 
     let pixel_format = decoder.get_pixel_format().map_err(Error::InvalidJpegXr)?;
-
-    let (jpeg_width, jpeg_height) = decoder.get_size().map_err(Error::InvalidJpegXr)?;
-    let jpeg_width = jpeg_width as u32;
-    let jpeg_height = jpeg_height as u32;
 
     let info = jpegxr::PixelInfo::from_format(pixel_format);
     let stride = jpeg_width as usize * info.bits_per_pixel() / 8;
@@ -513,17 +511,19 @@ fn decode_jpegxr(_: &[u8]) -> Result<Bitmap<'static>, Error> {
 }
 
 #[cfg(feature = "jpegxr")]
-fn decode_jpegxr_dimensions(data: &[u8]) -> Result<(u16, u16), Error> {
-    let (jpeg_width, jpeg_height) = jpegxr::ImageDecode::with_reader(Cursor::new(data))
-        .map_err(Error::InvalidJpegXr)?
-        .get_size()
-        .map_err(Error::InvalidJpegXr)?;
+fn decode_jpegxr_dimensions(data: &[u8]) -> Result<(u32, u32), Error> {
+    let decoder =
+        jpegxr::ImageDecode::with_reader(Cursor::new(data)).map_err(Error::InvalidJpegXr)?;
+    let (jpeg_width, jpeg_height) = decoder.get_size().map_err(Error::InvalidJpegXr)?;
+    let jpeg_width = u32::try_from(jpeg_width).map_err(|_| Error::TooLarge)?;
+    let jpeg_height = u32::try_from(jpeg_height).map_err(|_| Error::TooLarge)?;
+    validate_size(jpeg_width, jpeg_height)?;
 
-    Ok((jpeg_width as u16, jpeg_height as u16))
+    Ok((jpeg_width, jpeg_height))
 }
 
 #[cfg(not(feature = "jpegxr"))]
-fn decode_jpegxr_dimensions(_: &[u8]) -> Result<(u16, u16), Error> {
+fn decode_jpegxr_dimensions(_: &[u8]) -> Result<(u32, u32), Error> {
     Err(Error::Unimplemented("JPEG-XR decoding not compiled".into()))
 }
 
@@ -559,4 +559,70 @@ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(Error::InvalidZlibCompression)?;
     out_data.shrink_to_fit();
     Ok(out_data)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    // A 1x1 JPEG with a single orange pixel
+    #[rustfmt::skip]
+    const JPEG_BYTES: &[u8] = &[
+        0xff, 0xd8,             // Start of Image
+        0xff, 0xc0, 0x00, 0x11, // Start-of-Frame
+            0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+        0xff, 0xc4, 0x00, 0x14, // Define Huffman Tables
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+        0xff, 0xc4, 0x00, 0x14, // Define Huffman Tables
+            0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xc4, 0x00, 0x14, // Define Huffman Tables
+            0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08,
+        0xff, 0xc4, 0x00, 0x14, // Define Huffman Tables
+            0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xda, 0x00, 0x0c, // Start Of Scan
+            0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0x7a, 0x0e, 0x18, 0xaf,
+        0xff, 0xd9,             // End of Image
+    ];
+
+    #[rustfmt::skip]
+    const JPEG_TABLES_BYTES: &[u8] = &[
+        0xff, 0xd8,             // Start of Image
+        0xff, 0xdb, 0x00, 0x43, // Define Quantization Tables
+            0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05,
+            0x05, 0x04, 0x04, 0x05, 0x0a, 0x07, 0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d,
+            0x0e, 0x12, 0x10, 0x0d, 0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14, 0x15, 0x15, 0x15,
+            0x0c, 0x0f, 0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14,
+        0xff, 0xdb, 0x00, 0x43, // Define Quantization Tables
+            0x01, 0x03, 0x04, 0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0xff, 0xd9,             // End of Image
+    ];
+
+    #[test]
+    fn decode_jpeg_with_tables() {
+        let (width, height) = decode_define_bits_jpeg_dimensions(JPEG_BYTES).unwrap();
+        assert_eq!((width, height), (1, 1));
+        let bitmap = decode_define_bits_jpeg(
+            JPEG_BYTES,
+            None, /* no alpha */
+            Some(JPEG_TABLES_BYTES),
+        )
+        .unwrap();
+        assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
+        assert_eq!(bitmap.format(), BitmapFormat::Rgb);
+        assert_eq!(bitmap.data(), &[255, 127, 0]);
+
+        let mut concat = JPEG_TABLES_BYTES.to_vec();
+        concat.extend_from_slice(JPEG_BYTES);
+
+        let (width, height) = decode_define_bits_jpeg_dimensions(&concat).unwrap();
+        assert_eq!((width, height), (1, 1));
+        let bitmap = decode_define_bits_jpeg(&concat, None, None).unwrap();
+        assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
+        assert_eq!(bitmap.format(), BitmapFormat::Rgb);
+        assert_eq!(bitmap.data(), &[255, 127, 0]);
+    }
 }

@@ -10,12 +10,12 @@
 //! Objects that appeared, were swapped for another, flipped, turned or jumped far since the
 //! previous frame are drawn where they are (see `blend_matrix`).
 
-use crate::prelude::*;
 use ruffle_render::filters::Filter;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use swf::{ColorTransform, Fixed8, Fixed16};
+use swf::{Color, ColorTransform, Fixed8, Fixed16, Twips};
 use web_time::Instant;
 
 /// Moves longer than this (in the parent's pixels) within one frame are jumps, not motion.
@@ -757,7 +757,8 @@ mod tests {
     /// been called in every one of those walks.
     #[test]
     fn catching_up_is_blending_in_every_walk() {
-        use crate::prelude::*;
+        use ruffle_render::matrix::Matrix;
+        use swf::Twips;
         use ruffle_render::transform::Transform;
         let at = |x: f64| Transform {
             matrix: Matrix::translate(Twips::from_pixels(x), Twips::ZERO),

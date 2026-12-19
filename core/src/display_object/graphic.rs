@@ -4,10 +4,9 @@ use crate::avm2::{
     StageObject as Avm2StageObject,
 };
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{BoundsMode, DisplayObjectBase};
+use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
-use crate::prelude::*;
 use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::tessellation_cache::{Measure, TessellationCache};
 use crate::vminterface::Instantiator;
@@ -24,6 +23,7 @@ use std::cell::{OnceCell, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 use swf::extensions::ReadSwfExt;
+use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]

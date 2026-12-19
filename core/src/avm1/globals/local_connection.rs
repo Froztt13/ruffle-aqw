@@ -1,7 +1,7 @@
 //! LocalConnection class
 
 use crate::avm1::activation::Activation;
-use crate::avm1::amf::{deserialize_value, serialize};
+use crate::avm1::amf::{deserialize_local_connection_value, serialize_local_connection};
 use crate::avm1::error::Error;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{ActivationIdentifier, ExecutionReason, NativeObject, Object, Value};
@@ -110,14 +110,7 @@ impl<'gc> LocalConnection<'gc> {
         );
         let mut args = Vec::with_capacity(amf_arguments.len());
         for arg in amf_arguments {
-            let reader = flash_lso::read::Reader::default();
-            let value = deserialize_value(
-                &mut activation,
-                &arg,
-                &reader.amf0_decoder,
-                &mut Default::default(),
-            );
-            args.push(value);
+            args.push(deserialize_local_connection_value(&mut activation, &arg));
         }
         this.call_method(
             method_name,
@@ -231,7 +224,7 @@ pub fn send<'gc>(
 
     let mut amf_arguments = Vec::with_capacity(args.len() - 2);
     for arg in &args[2..] {
-        amf_arguments.push(serialize(activation, *arg));
+        amf_arguments.push(serialize_local_connection(activation, *arg));
     }
 
     activation.context.local_connections.send(

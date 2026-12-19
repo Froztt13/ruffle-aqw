@@ -264,9 +264,12 @@ impl<'gc> Object<'gc> {
                     let new_length = value.coerce_to_i32(activation)?;
                     let old_length = self.get_data(istr!("length"), activation);
                     if let Some(Value::Number(old_length)) = old_length {
-                        for i in new_length.max(0)..f64_to_wrapping_i32(old_length) {
-                            self.delete_element(activation, i);
-                        }
+                        delete_array_elements_in_range(
+                            self,
+                            activation,
+                            new_length.max(0),
+                            f64_to_wrapping_i32(old_length),
+                        );
                     }
                 } else if let Some(index) = parse_array_index(name) {
                     let length = self.length(activation)?;
@@ -898,22 +901,32 @@ impl<'gc> Object<'gc> {
         }
     }
 
-    pub fn set_native(self, mc: &Mutation<'gc>, native: NativeObject<'gc>) {
+    /// Sets the native data of this object, unless it already has some.
+    ///
+    /// Returns whether it was set, so that native constructors can skip
+    /// what Flash Player only does for objects that weren't native yet.
+    pub fn set_native(self, mc: &Mutation<'gc>, native: NativeObject<'gc>) -> bool {
         assert!(!matches!(native, NativeObject::None));
 
         let old_native = self.0.borrow().native;
         match old_native {
             // TODO(moulins): can `super` point to another `super`?
             NativeObject::Super(zuper) => zuper.this().set_native(mc, native),
-            NativeObject::None => self.0.borrow_mut(mc).native = native,
+            NativeObject::None => {
+                self.0.borrow_mut(mc).native = native;
+                true
+            }
             // Trying to construct the same object twice (e.g. with `super()`) does nothing.
-            _ if mem::discriminant(&old_native) == mem::discriminant(&native) => (),
+            _ if mem::discriminant(&old_native) == mem::discriminant(&native) => false,
             // FIXME: in FP, some native classes (e.g. Sound) appear to be constructible over
             // display objects; we don't support this properly.
             // See the `avm1/register_class_with_sound` test for an example.
-            _ => tracing::warn!(
-                "AVM1: tried to call set_native on an-already constructed native Object"
-            ),
+            _ => {
+                tracing::warn!(
+                    "AVM1: tried to call set_native on an-already constructed native Object"
+                );
+                false
+            }
         }
     }
 
@@ -988,9 +1001,12 @@ impl<'gc> Object<'gc> {
         if self.is_native_array() {
             let old_length = self.get_data(istr!("length"), activation);
             if let Some(Value::Number(old_length)) = old_length {
-                for i in new_length.max(0)..f64_to_wrapping_i32(old_length) {
-                    self.delete_element(activation, i);
-                }
+                delete_array_elements_in_range(
+                    self,
+                    activation,
+                    new_length.max(0),
+                    f64_to_wrapping_i32(old_length),
+                );
             }
         }
 
@@ -1052,6 +1068,52 @@ impl<'gc> Object<'gc> {
 
         let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
         self.delete(activation, index_str)
+    }
+}
+
+/// Delete array elements in a length-truncation range using the cheaper iteration strategy.
+///
+/// When the range is smaller than the number of stored properties, deleting indices directly
+/// avoids enumerating every property. Otherwise, enumerating own properties avoids walking
+/// large numbers of absent indices in a sparse array.
+/// Flash Player does not use this optimization and visits every index in the truncated range.
+fn delete_array_elements_in_range<'gc>(
+    object: Object<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    start: i32,
+    end: i32,
+) {
+    if start >= end {
+        return;
+    }
+
+    let range = start..end;
+    let range_length = range.len();
+    let property_count = object.0.borrow().properties.len();
+
+    if range_length <= property_count {
+        for index in range {
+            object.delete_element(activation, index);
+        }
+    } else {
+        let keys = object
+            .0
+            .borrow()
+            .properties
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+
+        for key in keys {
+            let Some(index) = super::parse_canonical_array_index(key.as_wstr()) else {
+                continue;
+            };
+
+            // Only delete properties whose names are canonical decimal indices.
+            if range.contains(&index) {
+                object.delete(activation, key);
+            }
+        }
     }
 }
 

@@ -3,9 +3,8 @@ use crate::avm2::StageObject as Avm2StageObject;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::graphic::deferred_shapes;
 use crate::display_object::interp::TweenRatio;
-use crate::display_object::{BoundsMode, DisplayObjectBase};
+use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::library::MovieLibrarySource;
-use crate::prelude::*;
 use crate::tag_utils::SwfMovie;
 use crate::tessellation_cache::{MadeFor, Measure, TessellationCache};
 use crate::vminterface::Instantiator;
@@ -19,7 +18,7 @@ use ruffle_render::commands::CommandHandler;
 use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
-use swf::{Fixed8, Fixed16};
+use swf::{CharacterId, Color, Fixed8, Fixed16, Point, Rectangle, Twips};
 use web_time::Instant;
 
 #[derive(Clone, Collect, Copy)]

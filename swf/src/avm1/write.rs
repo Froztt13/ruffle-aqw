@@ -1,12 +1,11 @@
 use crate::avm1::opcode::OpCode;
 use crate::avm1::types::*;
+use crate::string::SwfStr;
 use crate::write::SwfWriteExt;
 use std::io::{self, Result, Write};
 
 pub struct Writer<W: Write> {
     output: W,
-    #[expect(dead_code)]
-    version: u8,
 }
 
 impl<W: Write> SwfWriteExt for Writer<W> {
@@ -17,8 +16,8 @@ impl<W: Write> SwfWriteExt for Writer<W> {
 }
 
 impl<W: Write> Writer<W> {
-    pub fn new(output: W, version: u8) -> Self {
-        Self { output, version }
+    pub fn new(output: W) -> Self {
+        Self { output }
     }
 
     #[inline]
@@ -46,7 +45,7 @@ impl<W: Write> Writer<W> {
             Action::CastOp => self.write_small_action(OpCode::CastOp),
             Action::CharToAscii => self.write_small_action(OpCode::CharToAscii),
             Action::CloneSprite => self.write_small_action(OpCode::CloneSprite),
-            Action::ConstantPool(action) => self.write_constant_pool(action),
+            Action::ConstantPool(action) => self.write_constant_pool_raw(action),
             Action::Decrement => self.write_small_action(OpCode::Decrement),
             Action::DefineFunction(action) => self.write_define_function(action),
             Action::DefineFunction2(action) => self.write_define_function_2(action),
@@ -95,7 +94,7 @@ impl<W: Write> Writer<W> {
             Action::Play => self.write_small_action(OpCode::Play),
             Action::Pop => self.write_small_action(OpCode::Pop),
             Action::PreviousFrame => self.write_small_action(OpCode::PreviousFrame),
-            Action::Push(action) => self.write_push(action),
+            Action::Push(action) => self.write_push_raw(action),
             Action::PushDuplicate => self.write_small_action(OpCode::PushDuplicate),
             Action::RandomNumber => self.write_small_action(OpCode::RandomNumber),
             Action::RemoveSprite => self.write_small_action(OpCode::RemoveSprite),
@@ -168,11 +167,21 @@ impl<W: Write> Writer<W> {
         self.write_action_header(opcode, 0)
     }
 
-    fn write_constant_pool(&mut self, action: &ConstantPool) -> Result<()> {
-        let len = 2 + action.strings.iter().map(|c| c.len() + 1).sum::<usize>();
+    fn write_constant_pool_raw(&mut self, action: &ConstantPoolStrings) -> Result<()> {
+        use crate::extensions::ReadSwfExt;
+
+        let raw = action.inner.as_slice();
+        self.write_action_header(OpCode::ConstantPool, raw.len() + 2)?;
+        self.write_u16(action.count)?;
+        self.output.write_all(raw)?;
+        Ok(())
+    }
+
+    pub fn write_constant_pool(&mut self, strings: &[&SwfStr]) -> Result<()> {
+        let len = 2 + strings.iter().map(|c| c.len() + 1).sum::<usize>();
         self.write_action_header(OpCode::ConstantPool, len)?;
-        self.write_u16_len(action.strings.len(), "constant pool size")?;
-        for string in &action.strings {
+        self.write_u16_len(strings.len(), "constant pool size")?;
+        for string in strings {
             self.write_string(string)?;
         }
         Ok(())
@@ -270,9 +279,15 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_push(&mut self, action: &Push) -> Result<()> {
-        let len = action
-            .values
+    fn write_push_raw(&mut self, action: &PushValues) -> Result<()> {
+        let raw = action.as_strict_slice();
+        self.write_action_header(OpCode::Push, raw.len())?;
+        self.output.write_all(raw)?;
+        Ok(())
+    }
+
+    pub fn write_push(&mut self, values: &[Value]) -> Result<()> {
+        let len = values
             .iter()
             .map(|v| match *v {
                 Value::Str(string) => string.len() + 2,
@@ -280,17 +295,14 @@ impl<W: Write> Writer<W> {
                 Value::Register(_) | Value::Bool(_) => 2,
                 Value::Double(_) => 9,
                 Value::Float(_) | Value::Int(_) => 5,
-                Value::ConstantPool(v) => {
-                    if v < 256 {
-                        2
-                    } else {
-                        3
-                    }
-                }
+                Value::ConstantPool(v) if v < 256 => 2,
+                Value::ConstantPool(_) => 3,
+                Value::Invalid { .. } => 1,
             })
             .sum();
+
         self.write_action_header(OpCode::Push, len)?;
-        for value in &action.values {
+        for value in values {
             self.write_push_value(value)?;
         }
         Ok(())
@@ -328,15 +340,15 @@ impl<W: Write> Writer<W> {
                 self.write_u8(7)?;
                 self.write_i32(v)?;
             }
-            Value::ConstantPool(v) => {
-                if v < 256 {
-                    self.write_u8(8)?;
-                    self.write_u8(v as u8)?;
-                } else {
-                    self.write_u8(9)?;
-                    self.write_u16(v)?;
-                }
+            Value::ConstantPool(v) if v < 256 => {
+                self.write_u8(8)?;
+                self.write_u8(v as u8)?;
             }
+            Value::ConstantPool(v) => {
+                self.write_u8(9)?;
+                self.write_u16(v)?;
+            }
+            Value::Invalid { kind } => self.write_u8(kind)?,
         };
         Ok(())
     }
@@ -436,9 +448,9 @@ mod tests {
 
     #[test]
     fn write_action() {
-        for (swf_version, action, expected_bytes) in test_data::avm1_tests() {
+        for (_swf_version, action, expected_bytes) in test_data::avm1_tests() {
             let mut written_bytes = Vec::new();
-            Writer::new(&mut written_bytes, swf_version)
+            Writer::new(&mut written_bytes)
                 .write_action(&action)
                 .unwrap();
             assert_eq!(
@@ -448,9 +460,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn write_push() {
+        for (_swf_version, values, expected_bytes) in test_data::avm1_push_tests() {
+            let mut written_bytes = Vec::new();
+            Writer::new(&mut written_bytes).write_push(&values).unwrap();
+            assert_eq!(
+                written_bytes, expected_bytes,
+                "Error writing push values.\nTag:\nPush({values:?})\n\nWrote:\n{written_bytes:?}\n\nExpected:\n{expected_bytes:?}",
+            );
+        }
+    }
+
     fn write(action: &Action) -> Result<Vec<u8>> {
         let mut written_bytes = Vec::new();
-        Writer::new(&mut written_bytes, 10).write_action(action)?;
+        Writer::new(&mut written_bytes).write_action(action)?;
         Ok(written_bytes)
     }
 
@@ -486,22 +510,34 @@ mod tests {
 
     #[test]
     fn write_push_too_long() {
+        let mut written_bytes = Vec::new();
+        let mut writer = Writer::new(&mut written_bytes);
+
         let string = "a".repeat(u16::MAX as usize - 1);
-        assert_action_too_long(
-            &Action::Push(Push {
-                values: vec![Value::Str(string.as_str().into())],
-            }),
-            "action length 65536 does not fit in 16 bits",
+
+        let err = writer
+            .write_push(&[Value::Str(string.as_str().into())])
+            .expect_err("writing an oversized action should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "action length 65536 does not fit in 16 bits"
         );
     }
 
     #[test]
     fn write_constant_pool_too_long() {
-        assert_action_too_long(
-            &Action::ConstantPool(ConstantPool {
-                strings: vec!["".into(); u16::MAX as usize - 1],
-            }),
-            "action length 65536 does not fit in 16 bits",
+        let mut written_bytes = Vec::new();
+        let mut writer = Writer::new(&mut written_bytes);
+
+        let strings = vec!["".into(); u16::MAX as usize - 1];
+        let err = writer
+            .write_constant_pool(&strings)
+            .expect_err("writing an oversized action should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "action length 65536 does not fit in 16 bits"
         );
     }
 

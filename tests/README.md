@@ -6,9 +6,9 @@ are based around running a SWF and seeing what happens.
 To create a test, make a directory that looks like the following, at minimum:
 
 - `directory/`
-    - `test.swf`
-    - `test.toml`
-    - `output.txt`
+  - `test.swf`
+  - `test.toml`
+  - `output.txt`
 
 As best practice, please also include any source used to make the SWF, such as `test.fla` and/or any ActionScript files.
 
@@ -192,6 +192,30 @@ min_max_amplitude = 0.4
 # When the assertion passes in the future, it'll fail and alert that it now passes.
 known_failure = false
 
+# SharedObject options for the exact storage key used by the SWF (e.g.
+# localhost/test.swf/RuffleTest). This block is repeatable.
+[shared_objects."localhost/test.swf/RuffleTest"]
+
+# Path (without the .sol suffix) to preload into storage before the SWF runs.
+# Optional; omit this when the test does not need preloaded data.
+load = "initial"
+
+# Path (without the .sol suffix) to compare against after the SWF runs.
+# Optional; omit this for a load-only fixture.
+# Usually a file matching what Flash Player would generate.
+expected = "expected"
+
+# If true, Flash Player's serialized output is non-deterministic for this
+# SharedObject. The runner compares against expected.ruffle.sol instead of
+# requiring expected.sol. The corresponding expected.sol file must not exist.
+# This cannot be combined with known_failure.
+nondeterministic = false
+
+# If true, this SharedObject is known to fail its comparison against Flash.
+# This requires expected to be set and uses both expected.sol and
+# expected.ruffle.sol. It cannot be combined with nondeterministic.
+known_failure = false
+
 # A single device font provided for this test.
 [fonts.FONT_NAME] # FONT_NAME is a name of this particular font
 
@@ -238,8 +262,8 @@ japanese_mincho = ["Test Font", "Test Font Fallback"]
 # ...
 
 # To make tests easier to maintain, we encourage programmatic compilation of source files where possible.
-# This is currently limited to pure AVM1 code.
 # Multiple compiler steps can be included in a single test.
+# This cannot be overridden in subtests; instead, any subtest will trigger all compiler steps.
 [[compilers]]
 
 # Rascal can be used to compile AVM1 code.
@@ -312,17 +336,21 @@ optimize = true
 # Whether to include debug info in the bytecode.
 debug = false
 
-# SharedObject assertions to perform, with the exact SharedObject path (e.g. localhost/test.swf/localName). This block is repeatable.
-[shared_objects."name used in SWF"]
+[[compilers]]
 
-# Extension-less path to the expected sol file.
-# Usually a `.sol` file matching what Flash Player would generate.
-# The test runner will compare against expected + ".sol".
-expected = "foo"
+# swfasm can be used to compile a textual representation of a SWF file.
+# It gives full control over the tags, e.g. multiple frames, sprites and placements,
+# or hand-crafted tags and bytecode. AVM1 code can be embedded from ActionScript using Rascal.
+# See https://github.com/kjarosh/swfasm for the format.
+# Not all tags are supported yet; unsupported ones can be written using the `Raw` tag,
+# which should be replaced with a proper one once swfasm supports it.
+type = "Swfasm"
 
-# If true, this shared object is known to fail.
-# The test runner will compare against expected + ".ruffle.sol" instead.
-known_failure = false
+# The SWF to compile.
+target = "test.swf"
+
+# The swfasm source file. Paths of files referenced in it are relative to its directory.
+source = "test.swfasm"
 ```
 
 ## Multiple tests
@@ -345,22 +373,6 @@ player_options.version = 9
 [subtests.fp10]
 output_path = "output.fp10.txt"
 player_options.version = 10
-```
-
-## Frame-based tests
-
-Some older tests break with tick timing, so they instead use frames.
-When `num_frames` is specified, Ruffle's `tick` method will not be called and tick-based processing will not occur.
-Instead, `run_frame` will be called directly.
-
-Tests that use video or other tick processing must not use `num_frames`, and in general its use is deprecated.
-
-```toml
-# The number of frames of the SWF to run.
-num_frames = 1
-
-# If true, slow the tick rate to match the movie's requested FPS rate.
-sleep_to_meet_frame_rate = false
 ```
 
 ## Quit on demand

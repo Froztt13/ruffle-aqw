@@ -31,8 +31,9 @@ use crate::context_menu::{
 };
 use crate::display_object::Avm2MousePick;
 use crate::display_object::{
-    EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState, StageScaleMode,
-    StopOrPlay, TInteractiveObject, WindowMode,
+    DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
+    StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    WindowMode,
 };
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
@@ -52,7 +53,6 @@ use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
-use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::{AvmString, AvmStringInterner, StringContext};
@@ -70,6 +70,7 @@ use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
 use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
 use ruffle_render::commands::CommandList;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
@@ -81,6 +82,7 @@ use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use swf::{Color, Point, Rectangle, Twips};
 use tracing::instrument;
 use web_time::Instant;
 
@@ -340,11 +342,12 @@ pub struct Player {
 
     /// The runtime we're emulating (Flash Player or Adobe AIR).
     /// In Adobe AIR mode, additional classes are available
-    #[expect(unused)]
     player_runtime: PlayerRuntime,
 
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
+
+    tick_mode: TickMode,
 
     run_state: RunState,
     needs_render: bool,
@@ -600,10 +603,22 @@ impl Player {
         self.frame_accumulator += dt;
         let frame_duration = self.frame_duration();
 
+        // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
+        // remainder at the frame boundary and alternate zero and two frames per refresh. Run a frame
+        // due within half a tick (at most half a frame) now, so frames advance steadily.
+        let early_frame_tolerance = match self.tick_mode {
+            TickMode::Scheduling => FloatDuration::ZERO,
+            TickMode::ConstantRate => {
+                FloatDuration::from_millis((dt.min(frame_duration).as_millis() / 2.0).max(0.0))
+            }
+        };
+
         let max_frames_per_tick = self.max_frames_per_tick();
         let mut frame = 0;
 
-        while frame < max_frames_per_tick && self.frame_accumulator >= frame_duration {
+        while frame < max_frames_per_tick
+            && self.frame_accumulator + early_frame_tolerance >= frame_duration
+        {
             // AQW build (`RUFFLE_TEST_STOP_AT_FRAME=n`, testing): the movie runs its first n
             // frames and no more, so two runs of a moving scene can be compared at the same
             // frame (time goes on; pictures are still drawn). And no frame runs before the
@@ -671,6 +686,7 @@ impl Player {
 
         self.update_sockets();
         self.update_net_connections();
+        self.update_workers();
         self.update_timers(dt);
         // AQW build: no hit-test here. The frame that ran above did one, pointer and button
         // events do their own, and nothing is drawn before the next frame; ticks come far
@@ -688,6 +704,7 @@ impl Player {
 
     /// Returns the approximate duration of time until the next frame is due to run.
     /// This is only an approximation to be used for sleep durations.
+    /// Its main use is scheduling the next tick when the tick mode is `TickMode::Scheduling`.
     pub fn time_til_next_frame(&self) -> Duration {
         let mut time_til_next = self.time_til_next_movie_frame_float();
 
@@ -2605,10 +2622,9 @@ impl Player {
         crate::display_object::interp::frame_finished();
     }
 
-    #[instrument(level = "debug", skip_all)]
     pub fn render(&mut self) {
         let started = Instant::now();
-        self.render_inner();
+        self.render_impl::<true>();
         self.recent_render_timings
             .push_back(started.elapsed().as_secs_f64() * 1000.0);
         if self.recent_render_timings.len() > 10 {
@@ -2616,7 +2632,17 @@ impl Player {
         }
     }
 
-    fn render_inner(&mut self) {
+    /// Does everything `render` does, except drawing the frame itself.
+    ///
+    /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
+    /// `scrollRect` changes are applied) and bitmap caches are drawn, but the
+    /// frame isn't. This is for frames that nobody looks at, like in tests.
+    pub fn render_no_draw(&mut self) {
+        self.render_impl::<false>();
+    }
+
+    #[instrument(name = "render", level = "debug", skip_all)]
+    fn render_impl<const DRAW_FRAME: bool>(&mut self) {
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2664,6 +2690,7 @@ impl Player {
                 is_offscreen: false,
                 use_bitmap_cache: true,
                 stage,
+                player_runtime: this.player_runtime,
             };
 
             // AQW build: shapes this frame draws for the first time are tessellated together,
@@ -2713,8 +2740,16 @@ impl Player {
 
         crate::display_object::interp::end_render();
         crate::add_render_walk_micros(walk_started.elapsed().as_micros() as u64);
-        self.renderer
-            .submit_frame(background_color, commands, cache_draws);
+        if DRAW_FRAME {
+            self.renderer
+                .submit_frame(background_color, commands, cache_draws);
+        } else if !cache_draws.is_empty() {
+            // Even an empty frame gets cleared and copied to the target, which
+            // is expensive on software renderers, so only submit it when the
+            // bitmap caches need updating.
+            self.renderer
+                .submit_frame(background_color, CommandList::new(), cache_draws);
+        }
 
         self.needs_render = false;
     }
@@ -3209,6 +3244,13 @@ impl Player {
         })
     }
 
+    /// Apply worker state changes and dispatch their `workerState` events.
+    pub fn update_workers(&mut self) {
+        self.update(|context| {
+            Avm2::update_pending_workers(context);
+        });
+    }
+
     /// Update connected NetConnections.
     pub fn update_net_connections(&mut self) {
         self.mutate_with_update_context(|context| {
@@ -3387,6 +3429,7 @@ pub struct PlayerBuilder {
     player_version: Option<u8>,
     player_runtime: PlayerRuntime,
     player_mode: PlayerMode,
+    tick_mode: TickMode,
     quality: StageQuality,
     page_url: Option<String>,
     frame_rate: Option<f64>,
@@ -3448,6 +3491,7 @@ impl PlayerBuilder {
             player_version: None,
             player_runtime: PlayerRuntime::default(),
             player_mode: PlayerMode::default(),
+            tick_mode: TickMode::Scheduling,
             quality: StageQuality::High,
             page_url: None,
             frame_rate: None,
@@ -3648,6 +3692,12 @@ impl PlayerBuilder {
     /// Configures the player mode (default is `PlayerMode::Release`)
     pub fn with_player_mode(mut self, mode: PlayerMode) -> Self {
         self.player_mode = mode;
+        self
+    }
+
+    /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
+    pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
+        self.tick_mode = mode;
         self
     }
 
@@ -3870,6 +3920,7 @@ impl PlayerBuilder {
                 player_version,
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
+                tick_mode: self.tick_mode,
                 run_state: if self.autoplay {
                     RunState::Playing
                 } else {
@@ -4586,5 +4637,48 @@ mod tests {
         p.recent_run_frame_timings.clear();
         p.recent_run_frame_timings.push_back(3.0);
         assert_eq!(p.max_frames_per_tick(), 4);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TickMode {
+    /// The frontend ticks when `Player::time_til_next_frame` says to.
+    Scheduling,
+
+    /// The frontend ticks at a constant rate, e.g. on every display refresh.
+    ConstantRate,
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+
+    /// Frames run on each display refresh, with timestamps rounded to 0.1ms as browsers report them.
+    fn frames_per_refresh(refresh_hz: f64) -> Vec<usize> {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(60.0))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        let stamp = |k: u32| (f64::from(k) * 10_000.0 / refresh_hz).round() / 10.0;
+        (1..=240)
+            .map(|k| {
+                player.recent_run_frame_timings.clear();
+                player.tick(FloatDuration::from_millis(stamp(k) - stamp(k - 1)));
+                player.recent_run_frame_timings.len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jittered_refreshes_run_steady_frames() {
+        assert_eq!(frames_per_refresh(60.0), vec![1; 240]);
+        assert!(
+            frames_per_refresh(120.0)
+                .chunks(2)
+                .all(|pair| pair == [0, 1])
+        );
     }
 }

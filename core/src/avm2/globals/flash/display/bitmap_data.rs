@@ -4,8 +4,8 @@ use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::bytearray::ByteArrayStorage;
 use crate::avm2::error::{
-    Error2004Type, make_error_2004, make_error_2005, make_error_2008, make_error_2015,
-    make_error_2027,
+    Error2004Type, Error2006Type, make_error_2004, make_error_2005, make_error_2006,
+    make_error_2008, make_error_2015, make_error_2027, make_error_3699,
 };
 use crate::avm2::filters::FilterAvm2Ext;
 use crate::avm2::function::FunctionArgs;
@@ -13,6 +13,8 @@ use crate::avm2::globals::flash::display::display_object::object_to_rectangle;
 use crate::avm2::globals::flash::geom::transform::object_to_color_transform;
 use crate::avm2::globals::flash::geom::transform::object_to_matrix;
 use crate::avm2::globals::slots::{
+    flash_display_jpeg_encoder_options as jpeg_encoder_options_slots,
+    flash_display_png_encoder_options as png_encoder_options_slots,
     flash_geom_point as point_slots, flash_geom_rectangle as rectangle_slots,
 };
 pub use crate::avm2::object::bitmap_data_allocator;
@@ -23,10 +25,13 @@ use crate::avm2::vector::VectorStorage;
 use crate::avm2_stub_method;
 use crate::bitmap::bitmap_data::{BitmapData, ChannelOptions, ThresholdOperation};
 use crate::bitmap::bitmap_data::{BitmapDataDrawError, IBitmapDrawable};
-use crate::bitmap::{is_size_valid, operations};
+use crate::bitmap::is_size_valid;
+use crate::bitmap::operations::{self, EncodeOptions};
 use crate::character::{Character, CompressedBitmap};
 use crate::ecma_conversions::round_to_even;
 use crate::swf::BlendMode;
+use image::ImageError;
+use ruffle_render::bitmap::PixelRegion;
 use ruffle_render::filters::Filter;
 use ruffle_render::transform::Transform;
 use std::str::FromStr;
@@ -64,6 +69,16 @@ fn get_rectangle_x_y_width_height<'gc>(
     let height_int = y_max - y_int;
 
     Ok((x_int, y_int, width_int, height_int))
+}
+
+fn get_point_x_y<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    point: Object<'gc>,
+) -> Result<(i32, i32), Error<'gc>> {
+    let x = point.get_slot(point_slots::X).coerce_to_i32(activation)?;
+    let y = point.get_slot(point_slots::Y).coerce_to_i32(activation)?;
+
+    Ok((x, y))
 }
 
 /// Copy the static data from a given Bitmap into a new BitmapData.
@@ -241,12 +256,7 @@ pub fn copy_pixels<'gc>(
 
         let dest_point = args.get_object(activation, 2, "destPoint")?;
 
-        let dest_x = dest_point
-            .get_slot(point_slots::X)
-            .coerce_to_i32(activation)?;
-        let dest_y = dest_point
-            .get_slot(point_slots::Y)
-            .coerce_to_i32(activation)?;
+        let (dest_x, dest_y) = get_point_x_y(activation, dest_point)?;
 
         if let Some(src_bitmap) = source_bitmap.as_bitmap_data() {
             src_bitmap.check_valid(activation)?;
@@ -260,12 +270,7 @@ pub fn copy_pixels<'gc>(
                 let mut y = 0;
 
                 if let Some(alpha_point) = args.try_get_object(4) {
-                    x = alpha_point
-                        .get_slot(point_slots::X)
-                        .coerce_to_i32(activation)?;
-                    y = alpha_point
-                        .get_slot(point_slots::Y)
-                        .coerce_to_i32(activation)?;
+                    (x, y) = get_point_x_y(activation, alpha_point)?;
                 }
 
                 alpha_source = Some((alpha_bitmap, (x, y)));
@@ -585,12 +590,7 @@ pub fn copy_channel<'gc>(
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
         let dest_point = args.get_object(activation, 2, "destPoint")?;
 
-        let dest_x = dest_point
-            .get_slot(point_slots::X)
-            .coerce_to_i32(activation)?;
-        let dest_y = dest_point
-            .get_slot(point_slots::Y)
-            .coerce_to_i32(activation)?;
+        let (dest_x, dest_y) = get_point_x_y(activation, dest_point)?;
 
         let source_channel = args.get_i32(3);
 
@@ -785,14 +785,7 @@ pub fn hit_test<'gc>(
     };
 
     let first_point = args.get_object(activation, 0, "firstPoint")?;
-    let top_left = (
-        first_point
-            .get_slot(point_slots::X)
-            .coerce_to_i32(activation)?,
-        first_point
-            .get_slot(point_slots::Y)
-            .coerce_to_i32(activation)?,
-    );
+    let top_left = get_point_x_y(activation, first_point)?;
     let source_threshold = args.get_u32(1).clamp(0, u8::MAX.into()) as u8;
     let compare_object = args.get_value(2);
     let point_class = activation.avm2().classes().point.inner_class_definition();
@@ -808,16 +801,8 @@ pub fn hit_test<'gc>(
     };
 
     if compare_object.is_of_type(point_class) {
-        let test_point = (
-            compare_object
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?
-                - top_left.0,
-            compare_object
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?
-                - top_left.1,
-        );
+        let (x, y) = get_point_x_y(activation, compare_object)?;
+        let test_point = (x - top_left.0, y - top_left.1);
 
         Ok(Value::Bool(operations::hit_test_point(
             activation.context.renderer,
@@ -855,14 +840,7 @@ pub fn hit_test<'gc>(
     } else if let Some(other_bmd) = compare_object.as_bitmap_data() {
         other_bmd.check_valid(activation)?;
         let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
-        let second_point = (
-            second_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            second_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let second_point = get_point_x_y(activation, second_point)?;
         let second_threshold = args.get_u32(4).clamp(0, u8::MAX.into()) as u8;
 
         let result = operations::hit_test_bitmapdata(
@@ -883,14 +861,7 @@ pub fn hit_test<'gc>(
         let other_bmd = bitmap.bitmap_data();
         other_bmd.check_valid(activation)?;
         let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
-        let second_point = (
-            second_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            second_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let second_point = get_point_x_y(activation, second_point)?;
         let second_threshold = args.get_u32(4).clamp(0, u8::MAX.into()) as u8;
 
         Ok(Value::Bool(operations::hit_test_bitmapdata(
@@ -1182,14 +1153,7 @@ pub fn apply_filter<'gc>(
             source_rect.height().to_pixels().ceil() as u32,
         );
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
         operations::apply_filter(
             activation.context,
@@ -1252,14 +1216,7 @@ pub fn palette_map<'gc>(
             source_rect.height().to_pixels().ceil() as i32,
         );
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
         let mut get_channel = |index: usize, shift: usize| -> Result<[u32; 256], Error<'gc>> {
             let arg = args.try_get_object(index);
@@ -1371,14 +1328,7 @@ pub fn threshold<'gc>(
         let src_bitmap = args.get_object(activation, 0, "sourceBitmapData")?;
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
         let operation = args.get_string_non_null(activation, 3, "operationStr")?;
         let threshold = args.get_u32(4);
         let color = args.get_u32(5);
@@ -1504,14 +1454,7 @@ pub fn pixel_dissolve<'gc>(
             get_rectangle_x_y_width_height(activation, source_rect)?;
 
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
         let random_seed = args.get_i32(3);
 
@@ -1561,19 +1504,8 @@ pub fn merge<'gc>(
             get_rectangle_x_y_width_height(activation, source_rect)?
         };
 
-        let dest_point = {
-            let dest_point = args.get_object(activation, 2, "destPoint")?;
-
-            let x = dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?;
-
-            let y = dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?;
-
-            (x, y)
-        };
+        let dest_point = args.get_object(activation, 2, "destPoint")?;
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
         let red_mult = args.get_i32(3);
         let green_mult = args.get_i32(4);
@@ -1596,4 +1528,97 @@ pub fn merge<'gc>(
     }
 
     Ok(Value::Undefined)
+}
+
+/// Implements `BitmapData.encode`
+pub fn encode<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let this = this.as_object().unwrap();
+
+    if let Some(bitmap_data) = this.as_bitmap_data() {
+        bitmap_data.check_valid(activation)?;
+
+        let rectangle = args.get_object(activation, 0, "rect")?;
+        let (x, y, width, height) = get_rectangle_x_y_width_height(activation, rectangle)?;
+
+        let compressor = args.get_object(activation, 1, "compressor")?;
+
+        if width <= 0 || height <= 0 {
+            return Err(make_error_2006(activation, Error2006Type::ArgumentError));
+        }
+
+        let mut region = PixelRegion::for_region_i32(x, y, width, height);
+        region.clamp(bitmap_data.width(), bitmap_data.height());
+
+        if region.width() == 0 || region.height() == 0 {
+            return Err(make_error_2006(activation, Error2006Type::ArgumentError));
+        }
+
+        let output_bytearray = if let Some(ba) = args.try_get_object(2) {
+            ba.as_bytearray_object().unwrap()
+        } else {
+            let storage = ByteArrayStorage::new(activation.context);
+            ByteArrayObject::from_storage(activation.context, storage)
+        };
+
+        let class_defs = activation.avm2().class_defs();
+
+        let options = if compressor.is_of_type(class_defs.jpegencoder_options) {
+            let quality = compressor
+                .get_slot(jpeg_encoder_options_slots::QUALITY)
+                .as_u32();
+
+            if quality > 100 {
+                return Err(make_error_2006(activation, Error2006Type::RangeError));
+            }
+
+            // Flash treats a quality of 0 like 1.
+            EncodeOptions::Jpeg {
+                quality: quality.max(1) as u8,
+            }
+        } else if compressor.is_of_type(class_defs.pngencoder_options) {
+            let fast_compression = compressor
+                .get_slot(png_encoder_options_slots::FAST_COMPRESSION)
+                .coerce_to_boolean();
+
+            EncodeOptions::Png { fast_compression }
+        } else if compressor.is_of_type(class_defs.jpegxrencoder_options) {
+            avm2_stub_method!(
+                activation,
+                "flash.display.BitmapData",
+                "encode",
+                "with JPEGXREncoderOptions"
+            );
+            return Ok(Value::Null);
+        } else {
+            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+        };
+
+        // Flash's JPEG encoder has the same size limit as libjpeg.
+        const JPEG_MAX_DIMENSION: u32 = 65500;
+        if matches!(options, EncodeOptions::Jpeg { .. })
+            && (region.width() > JPEG_MAX_DIMENSION || region.height() > JPEG_MAX_DIMENSION)
+        {
+            return Err(make_error_3699(activation));
+        }
+
+        operations::encode(
+            bitmap_data,
+            activation.context.renderer,
+            region,
+            options,
+            &mut output_bytearray.storage_mut(),
+        )
+        .map_err(|e| match e {
+            ImageError::IoError(_) => make_error_2006(activation, Error2006Type::RangeError),
+            _ => make_error_3699(activation),
+        })?;
+
+        return Ok(output_bytearray.into());
+    }
+
+    Ok(Value::Null)
 }
