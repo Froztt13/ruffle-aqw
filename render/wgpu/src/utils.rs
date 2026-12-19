@@ -314,11 +314,32 @@ pub fn buffer_to_image(
     })
 }
 
+fn clamp_sample_count_for_adapter(
+    device_type: wgpu::DeviceType,
+    sample_count: u32,
+    allow_software_msaa: bool,
+) -> u32 {
+    if crate::is_software_adapter(device_type) && !allow_software_msaa {
+        1
+    } else {
+        sample_count
+    }
+}
+
 pub fn supported_sample_count(
     adapter: &wgpu::Adapter,
     mut sample_count: u32,
     format: wgpu::TextureFormat,
 ) -> u32 {
+    let allow_software_msaa = std::env::var_os("RUFFLE_TEST_SAMPLES").is_some();
+    sample_count = clamp_sample_count_for_adapter(
+        adapter.get_info().device_type,
+        sample_count,
+        allow_software_msaa,
+    );
+    if sample_count <= 1 {
+        return 1;
+    }
     let features = adapter.get_texture_format_features(format).flags;
 
     // Keep halving the sample count until we get one that's supported - or 1 (no multisampling)
@@ -644,5 +665,25 @@ mod tests {
             super::capture_image(&device, &buffer, &dimensions, None, |rgba, _| rgba.to_vec());
         assert_eq!(read.len(), dimensions.padded_bytes_per_row as usize * 2);
         assert!(read.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn software_adapter_clamps_sample_count_unless_explicitly_overridden() {
+        assert_eq!(
+            super::clamp_sample_count_for_adapter(wgpu::DeviceType::Cpu, 4, false),
+            1
+        );
+        assert_eq!(
+            super::clamp_sample_count_for_adapter(wgpu::DeviceType::Cpu, 8, true),
+            8
+        );
+        assert_eq!(
+            super::clamp_sample_count_for_adapter(wgpu::DeviceType::IntegratedGpu, 4, false),
+            4
+        );
+        assert_eq!(
+            super::clamp_sample_count_for_adapter(wgpu::DeviceType::DiscreteGpu, 4, false),
+            4
+        );
     }
 }

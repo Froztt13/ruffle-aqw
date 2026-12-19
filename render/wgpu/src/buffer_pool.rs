@@ -57,9 +57,17 @@ impl TexturePool {
     }
 }
 
-/// AQW build: whether the GPU shares the system's memory, if known yet (see `INTEGRATED`).
-pub(crate) fn is_integrated() -> bool {
-    INTEGRATED.get().copied().unwrap_or(false)
+/// AQW build: memory tier of the active graphics adapter, if recorded yet.
+pub(crate) fn adapter_tier() -> crate::AdapterTier {
+    ADAPTER_TIER
+        .get()
+        .copied()
+        .unwrap_or(crate::AdapterTier::Discrete)
+}
+
+/// Records the active adapter's memory tier once at backend startup (or first texture allocation).
+pub(crate) fn record_adapter_tier(device_type: wgpu::DeviceType) -> crate::AdapterTier {
+    *ADAPTER_TIER.get_or_init(|| crate::AdapterTier::from_device_type(device_type))
 }
 
 impl Drop for TexturePool {
@@ -75,54 +83,65 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 /// AQW build: every live pool's idle bytes, so the pools share one budget (see `idle_budget`).
 static POOL_IDLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// AQW build: whether the GPU shares the system's memory (integrated graphics), known from
-/// the first texture any pool makes (the adapter isn't at hand when a pool is made). One
-/// answer for the process: it used to be per pool, and the budget line said "no" on an
-/// Intel laptop because a pool that had made no texture yet asked first.
-static INTEGRATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// AQW build: memory tier of the active graphics adapter (`Discrete`, `Integrated`, or
+/// `Software`), recorded once at backend startup or first texture allocation.
+static ADAPTER_TIER: std::sync::OnceLock<crate::AdapterTier> = std::sync::OnceLock::new();
 
-/// AQW build: the idle textures all pools together may keep. Each pool had its own 512 MB
-/// limit, and a boss fight filled both the layer pool and the cache pool at once: 1 GB of
-/// textures nobody was using. On integrated graphics that is 1 GB of the system's RAM (the
-/// GPU shares it), so the budget is far smaller there: it was 256 MB; with 64 MB a laptop's
-/// Intel UHD 620 kept 47-71 MB of spare textures instead of 107-240 in the same rooms, made
-/// textures for 1.3 ms a picture in a boss fight instead of 0.4-0.8, and held the same 30
-/// frames a second (the user's laptop, 2026-11-15). `RUFFLE_POOL_IDLE_MB` overrides it (0 =
-/// no limit), for comparisons; while the GPU's memory is nearly full, no more than that is
-/// kept on any graphics.
-fn idle_budget(integrated: bool) -> u64 {
-    const DISCRETE_MB: u64 = 512;
-    const INTEGRATED_MB: u64 = 64;
-    const PRESSURE_MB: u64 = 64;
-    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    let limit = match OVERRIDE.get_or_init(|| {
-        std::env::var("RUFFLE_POOL_IDLE_MB")
-            .ok()
-            .and_then(|mb| mb.parse().ok())
-    }) {
-        Some(mb) => *mb,
-        None if integrated => INTEGRATED_MB,
-        None => DISCRETE_MB,
+const DISCRETE_IDLE_MB: u64 = 512;
+const INTEGRATED_IDLE_MB: u64 = 64;
+const SOFTWARE_IDLE_MB: u64 = 32;
+const PRESSURE_IDLE_MB: u64 = 64;
+
+fn idle_budget_for_tier(
+    tier: crate::AdapterTier,
+    pressure: bool,
+    override_mb: Option<u64>,
+) -> u64 {
+    let limit_mb = match override_mb {
+        Some(mb) => mb,
+        None => match tier {
+            crate::AdapterTier::Software => SOFTWARE_IDLE_MB,
+            crate::AdapterTier::Integrated => INTEGRATED_IDLE_MB,
+            crate::AdapterTier::Discrete => DISCRETE_IDLE_MB,
+        },
     };
-    LOGGED.get_or_init(|| {
-        tracing::info!(
-            target: "ruffle_aqw_perf",
-            "idle texture budget: {limit} MB shared by the layer and cache pools (integrated graphics: {})",
-            if integrated { "yes" } else { "no" }
-        );
-    });
-    let limit = limit << 20;
-    if MEMORY_PRESSURE.load(Ordering::Relaxed) {
-        let pressure = PRESSURE_MB << 20;
+    let limit = limit_mb << 20;
+    if pressure {
+        let pressure_limit = PRESSURE_IDLE_MB << 20;
         if limit == 0 {
-            pressure
+            pressure_limit
         } else {
-            limit.min(pressure)
+            limit.min(pressure_limit)
         }
     } else {
         limit
     }
+}
+
+/// AQW build: the idle textures all pools together may keep. Each pool had its own 512 MB
+/// limit, and a boss fight filled both the layer pool and the cache pool at once: 1 GB of
+/// textures nobody was using. On integrated graphics and CPU software adapters (WARP,
+/// llvmpipe, SwiftShader) that comes directly out of system RAM, so their budgets are capped
+/// to 64 MB and 32 MB respectively. `RUFFLE_POOL_IDLE_MB` overrides it (0 = no limit); while
+/// the GPU's memory is nearly full, no more than 64 MB is kept on any graphics.
+fn idle_budget(tier: crate::AdapterTier) -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let override_mb = *OVERRIDE.get_or_init(|| {
+        std::env::var("RUFFLE_POOL_IDLE_MB")
+            .ok()
+            .and_then(|mb| mb.parse().ok())
+    });
+    let base_bytes = idle_budget_for_tier(tier, false, override_mb);
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "idle texture budget: {} MB shared by the layer and cache pools (adapter tier: {:?})",
+            base_bytes >> 20,
+            tier,
+        );
+    });
+    idle_budget_for_tier(tier, MEMORY_PRESSURE.load(Ordering::Relaxed), override_mb)
 }
 
 impl TexturePool {
@@ -151,9 +170,7 @@ impl TexturePool {
             format,
             sample_count,
         };
-        INTEGRATED.get_or_init(|| {
-            descriptors.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
-        });
+        record_adapter_tier(descriptors.adapter.get_info().device_type);
         // AQW build: on a GPU that's out of memory (2 GB laptop cards in crowded AQW rooms) the
         // new texture is invalid, and using it was a fatal error. Free this pool's idle
         // textures, let the GPU release them, and try once more.
@@ -319,10 +336,10 @@ impl TexturePool {
     /// sizes first, never the ones the last two frames used, so steady reuse is unaffected.
     fn limit_idle_bytes(&mut self) {
         // Unknown only while no pool has made a texture: nothing is idle yet either.
-        let Some(&integrated) = INTEGRATED.get() else {
+        let Some(&tier) = ADAPTER_TIER.get() else {
             return;
         };
-        let budget = idle_budget(integrated);
+        let budget = idle_budget(tier);
         // Turu (R6): sum idle bytes without allocating; only collect + sort size buckets when
         // over budget.
         let mut total: u64 = self
@@ -515,5 +532,27 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
 
     fn deref(&self) -> &Self::Target {
         self.item.as_ref().expect("Item should exist until dropped")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AdapterTier;
+
+    #[test]
+    fn idle_budget_scales_by_adapter_tier_and_pressure() {
+        assert_eq!(idle_budget_for_tier(AdapterTier::Discrete, false, None), 512 << 20);
+        assert_eq!(idle_budget_for_tier(AdapterTier::Integrated, false, None), 64 << 20);
+        assert_eq!(idle_budget_for_tier(AdapterTier::Software, false, None), 32 << 20);
+
+        // Under memory pressure, Discrete/Integrated clamp to 64 MB while Software stays at 32 MB.
+        assert_eq!(idle_budget_for_tier(AdapterTier::Discrete, true, None), 64 << 20);
+        assert_eq!(idle_budget_for_tier(AdapterTier::Integrated, true, None), 64 << 20);
+        assert_eq!(idle_budget_for_tier(AdapterTier::Software, true, None), 32 << 20);
+
+        // Explicit RUFFLE_POOL_IDLE_MB override still works and pressure clamps unlimited (0).
+        assert_eq!(idle_budget_for_tier(AdapterTier::Software, false, Some(128)), 128 << 20);
+        assert_eq!(idle_budget_for_tier(AdapterTier::Discrete, true, Some(0)), 64 << 20);
     }
 }

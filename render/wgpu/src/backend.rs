@@ -457,6 +457,20 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let gpu_timer = crate::gpu_timing::GpuTimer::new(&descriptors);
 
         let uniform_alignment = descriptors.limits.min_uniform_buffer_offset_alignment as u64;
+        let adapter_tier =
+            crate::buffer_pool::record_adapter_tier(descriptors.adapter.get_info().device_type);
+        let mesh_chunk_bytes = if std::env::var_os("RUFFLE_NO_SHARED_SHAPES").is_some() {
+            4
+        } else if adapter_tier == crate::AdapterTier::Software {
+            2 << 20
+        } else {
+            8 << 20
+        };
+        let uniform_chunk_bytes = if adapter_tier == crate::AdapterTier::Software {
+            512 << 10
+        } else {
+            1 << 20
+        };
         let mut this = Self {
             descriptors,
             target,
@@ -477,18 +491,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 "Shape geometry",
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
                 4,
-                // `RUFFLE_NO_SHARED_SHAPES`: one buffer per shape again, for A/B comparisons.
-                if std::env::var_os("RUFFLE_NO_SHARED_SHAPES").is_some() {
-                    4
-                } else {
-                    8 << 20
-                },
+                mesh_chunk_bytes,
             ),
             uniform_arena: crate::arena::BufferArena::new(
                 "Shape uniforms",
                 wgpu::BufferUsages::UNIFORM,
                 uniform_alignment,
-                1 << 20,
+                uniform_chunk_bytes,
             ),
             gradient_cache: GradientCache::default(),
             background_shapes: BackgroundShapes::new(),
@@ -1572,7 +1581,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         // AQW build: the picture is recorded: forget stale cached layers (see `layer_cache`).
         self.texture_pool
             .layer_cache()
-            .end_picture(crate::buffer_pool::is_integrated());
+            .end_picture(crate::buffer_pool::adapter_tier());
         // AQW build: free layer/filter textures of sizes unused for ~10 s at 24 fps.
         self.texture_pool.end_frame(240);
         // AQW build: cacheAsBitmap textures not reused within ~1 s, and within 64 MB (16 MB

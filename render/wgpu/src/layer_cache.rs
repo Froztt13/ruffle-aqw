@@ -150,6 +150,16 @@ const BUDGET_DISCRETE_MB: u64 = 256;
 const BUDGET_INTEGRATED_MB: u64 = 64;
 const BUDGET_PRESSURE_MB: u64 = 32;
 
+fn budget_mb_for_tier(tier: crate::AdapterTier, pressure: bool) -> u64 {
+    if pressure || tier == crate::AdapterTier::Software {
+        BUDGET_PRESSURE_MB
+    } else if tier == crate::AdapterTier::Integrated {
+        BUDGET_INTEGRATED_MB
+    } else {
+        BUDGET_DISCRETE_MB
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     page: Arc<AtlasPage>,
@@ -351,8 +361,8 @@ impl LayerCache {
     }
 
     /// Once per picture, after it was recorded: forgets stale entries, compacts sparse pages
-    /// and keeps within the byte budget. `integrated`: the GPU shares the system's memory.
-    pub fn end_picture(&mut self, integrated: bool) {
+    /// and keeps within the byte budget for `tier` (`Software` uses the tightest budget).
+    pub fn end_picture(&mut self, tier: crate::AdapterTier) {
         self.picture += 1;
         self.checks_this_picture = 0;
         self.hits_last_picture = std::mem::take(&mut self.hits_this_picture);
@@ -402,13 +412,10 @@ impl LayerCache {
             }
         }
 
-        let budget_mb = if crate::buffer_pool::MEMORY_PRESSURE.load(Ordering::Relaxed) {
-            BUDGET_PRESSURE_MB
-        } else if integrated {
-            BUDGET_INTEGRATED_MB
-        } else {
-            BUDGET_DISCRETE_MB
-        };
+        let budget_mb = budget_mb_for_tier(
+            tier,
+            crate::buffer_pool::MEMORY_PRESSURE.load(Ordering::Relaxed),
+        );
         let mut bytes: u64 = pages.values().map(|(_, _, bytes)| bytes).sum();
         if bytes > budget_mb << 20 {
             // Least recently used first; a page's bytes are freed with its last entry.
@@ -576,4 +583,20 @@ fn hash_transform(transform: &Transform, hasher: &mut DefaultHasher) -> Option<(
     hasher.write_i16(color.b_add);
     hasher.write_i16(color.a_add);
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AdapterTier;
+
+    #[test]
+    fn layer_cache_budget_scales_by_adapter_tier_and_pressure() {
+        assert_eq!(budget_mb_for_tier(AdapterTier::Discrete, false), 256);
+        assert_eq!(budget_mb_for_tier(AdapterTier::Integrated, false), 64);
+        assert_eq!(budget_mb_for_tier(AdapterTier::Software, false), 32);
+        assert_eq!(budget_mb_for_tier(AdapterTier::Discrete, true), 32);
+        assert_eq!(budget_mb_for_tier(AdapterTier::Integrated, true), 32);
+        assert_eq!(budget_mb_for_tier(AdapterTier::Software, true), 32);
+    }
 }

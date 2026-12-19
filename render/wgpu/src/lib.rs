@@ -1150,6 +1150,44 @@ pub fn on_every_worker_later(f: impl Fn() + Send + Sync + 'static) {
     rayon::spawn_broadcast(move |_| f());
 }
 
+/// Memory-tier classification of a `wgpu::Adapter` for pool, cache, and arena sizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterTier {
+    /// Dedicated GPU with its own VRAM.
+    Discrete,
+    /// Integrated GPU sharing system RAM.
+    Integrated,
+    /// CPU software rasterizer (e.g. Microsoft WARP, Mesa llvmpipe, Android SwiftShader).
+    Software,
+}
+
+impl AdapterTier {
+    #[must_use]
+    pub const fn from_device_type(device_type: wgpu::DeviceType) -> Self {
+        match device_type {
+            wgpu::DeviceType::Cpu => Self::Software,
+            wgpu::DeviceType::IntegratedGpu => Self::Integrated,
+            _ => Self::Discrete,
+        }
+    }
+}
+
+/// Returns `true` when `device_type` is a CPU software rasterizer (`wgpu::DeviceType::Cpu`).
+#[must_use]
+pub const fn is_software_adapter(device_type: wgpu::DeviceType) -> bool {
+    matches!(device_type, wgpu::DeviceType::Cpu)
+}
+
+/// Returns `true` when `device_type` allocates GPU resources directly out of system RAM
+/// (`IntegratedGpu` or `Cpu`).
+#[must_use]
+pub const fn is_shared_memory_adapter(device_type: wgpu::DeviceType) -> bool {
+    matches!(
+        device_type,
+        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+    )
+}
+
 pub fn set_memory_pressure(on: bool) {
     buffer_pool::MEMORY_PRESSURE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
