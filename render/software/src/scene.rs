@@ -1,4 +1,7 @@
 use crate::bitmap::{as_software_texture, transform_pixmap_region};
+use crate::dirty::{
+    DirtyRect, screen_bounds_for_bitmap, screen_bounds_for_shape, screen_bounds_for_unit_rect,
+};
 use crate::shape::{
     SoftwareDraw, SoftwareFillStyle, as_software_shape, build_gradient, color_to_alpha_color,
     compute_stroke_width, make_stroke, matrix_to_affine, raw_color_to_alpha_color,
@@ -42,6 +45,10 @@ pub struct SceneExecutor<'a> {
     active_clips: usize,
     /// Nested masks encountered while already building/clearing a mask are skipped cleanly.
     nested_mask_skips: u32,
+    /// Optional tile-aligned dirty rect; non-mask draws outside this rect are culled.
+    dirty_clip: Option<DirtyRect>,
+    /// Number of top-level/nested draw commands skipped due to `dirty_clip`.
+    culled_draws: u64,
 }
 
 impl<'a> SceneExecutor<'a> {
@@ -50,6 +57,7 @@ impl<'a> SceneExecutor<'a> {
         resources: &'a mut Resources,
         strip_cache: Option<&'a mut StripCache>,
         aliasing_threshold: Option<u8>,
+        dirty_clip: Option<DirtyRect>,
     ) -> Self {
         Self {
             ctx,
@@ -60,15 +68,19 @@ impl<'a> SceneExecutor<'a> {
             open_layers: 0,
             active_clips: 0,
             nested_mask_skips: 0,
+            dirty_clip,
+            culled_draws: 0,
         }
     }
 
-    /// Ensures any unclosed clip/blend layers are popped before rasterization.
-    pub fn finish(mut self) {
+    /// Ensures any unclosed clip/blend layers are popped before rasterization and returns the
+    /// number of draws culled against `dirty_clip`.
+    pub fn finish(mut self) -> u64 {
         while self.open_layers > 0 {
             self.ctx.pop_layer();
             self.open_layers -= 1;
         }
+        self.culled_draws
     }
 
     #[inline]
@@ -267,6 +279,19 @@ impl CommandHandler for SceneExecutor<'_> {
             return;
         }
 
+        if let Some(dirty) = self.dirty_clip {
+            let bounds = screen_bounds_for_bitmap(
+                &transform.matrix,
+                region,
+                self.ctx.width(),
+                self.ctx.height(),
+            );
+            if bounds.is_none_or(|b| !b.intersects(dirty)) {
+                self.culled_draws += 1;
+                return;
+            }
+        }
+
         let Some(tex) = as_software_texture(&bitmap) else {
             return;
         };
@@ -325,9 +350,17 @@ impl CommandHandler for SceneExecutor<'_> {
             return;
         }
 
-        let ct = &transform.color_transform;
         let scene_w = self.ctx.width();
         let scene_h = self.ctx.height();
+        if let Some(dirty) = self.dirty_clip {
+            let bounds = screen_bounds_for_shape(shape, &transform.matrix, scene_w, scene_h);
+            if bounds.is_none_or(|b| !b.intersects(dirty)) {
+                self.culled_draws += 1;
+                return;
+            }
+        }
+
+        let ct = &transform.color_transform;
         for (draw_index, draw) in shape.draws.iter().enumerate() {
             match draw {
                 SoftwareDraw::Fill {
@@ -464,7 +497,13 @@ impl CommandHandler for SceneExecutor<'_> {
                 num_threads: 0,
             },
         );
-        let mut mask_exec = SceneExecutor::new(&mut mask_ctx, self.resources, None, self.aliasing_threshold);
+        let mut mask_exec = SceneExecutor::new(
+            &mut mask_ctx,
+            self.resources,
+            None,
+            self.aliasing_threshold,
+            None,
+        );
         mask_commands.execute(&mut mask_exec);
         mask_exec.finish();
         mask_ctx.flush();
@@ -493,6 +532,14 @@ impl CommandHandler for SceneExecutor<'_> {
         }
         if color.a == 0 {
             return;
+        }
+        if let Some(dirty) = self.dirty_clip {
+            let bounds =
+                screen_bounds_for_unit_rect(&matrix, self.ctx.width(), self.ctx.height());
+            if bounds.is_none_or(|b| !b.intersects(dirty)) {
+                self.culled_draws += 1;
+                return;
+            }
         }
         self.ctx.reset_tint();
         self.ctx.reset_paint_transform();

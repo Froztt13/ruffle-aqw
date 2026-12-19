@@ -1,6 +1,7 @@
 use ruffle_render::bitmap::{Bitmap, BitmapHandle, BitmapHandleImpl, PixelRegion, SyncHandle};
 use ruffle_render::error::Error;
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use swf::ColorTransform;
 use vello_common::pixmap::PixelMetadata;
@@ -11,9 +12,13 @@ use vello_cpu::peniko::ImageAlphaType;
 /// Maximum texture dimension supported by `vello_cpu::Pixmap` (`u16::MAX`).
 pub const MAX_PIXMAP_DIM: u32 = u16::MAX as u32;
 
+static NEXT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// CPU-backed premultiplied RGBA8 bitmap texture owned by a [`BitmapHandle`].
 #[derive(Debug)]
 pub struct SoftwareTexture {
+    id: u64,
+    generation: AtomicU64,
     pixmap: RwLock<Arc<Pixmap>>,
 }
 
@@ -22,8 +27,20 @@ impl BitmapHandleImpl for SoftwareTexture {}
 impl SoftwareTexture {
     pub fn new(pixmap: Pixmap) -> Self {
         Self {
+            id: NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(1),
             pixmap: RwLock::new(Arc::new(pixmap)),
         }
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn empty(width: u32, height: u32) -> Result<Self, Error> {
@@ -46,6 +63,7 @@ impl SoftwareTexture {
     pub fn replace_pixmap(&self, pixmap: Pixmap) {
         let mut guard = self.pixmap.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(pixmap);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn update_region(&self, bitmap: Bitmap<'_>, region: PixelRegion) -> Result<(), Error> {
@@ -75,6 +93,7 @@ impl SoftwareTexture {
             dst_pixels[dst_row..dst_row + copy_w]
                 .copy_from_slice(&src_pixels[src_row..src_row + copy_w]);
         }
+        self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
@@ -261,6 +280,16 @@ pub fn premultiply_f32(r: f32, g: f32, b: f32, a: f32) -> PremulRgba8 {
 /// Computes the vertical row band `(first_y, rows_height)` that changed between `prev` and `curr`.
 /// Returns `None` when the two pixmaps are byte-identical (allowing upload to be skipped).
 pub fn compute_dirty_rows(prev: &Pixmap, curr: &Pixmap) -> Option<(u32, u32)> {
+    compute_dirty_rows_in_range(prev, curr, 0, usize::from(curr.height()))
+}
+
+/// Computes the changed vertical row band restricted to `y_start..y_end` (exclusive).
+pub fn compute_dirty_rows_in_range(
+    prev: &Pixmap,
+    curr: &Pixmap,
+    y_start: usize,
+    y_end: usize,
+) -> Option<(u32, u32)> {
     let w = usize::from(curr.width());
     let h = usize::from(curr.height());
     if w == 0 || h == 0 {
@@ -270,16 +299,22 @@ pub fn compute_dirty_rows(prev: &Pixmap, curr: &Pixmap) -> Option<(u32, u32)> {
         return Some((0, h as u32));
     }
 
+    let y0 = y_start.min(h);
+    let y1 = y_end.min(h);
+    if y0 >= y1 {
+        return None;
+    }
+
     let row_bytes = w * 4;
     let prev_bytes = prev.data_as_u8_slice();
     let curr_bytes = curr.data_as_u8_slice();
 
-    let first_y = (0..h).find(|&y| {
+    let first_y = (y0..y1).find(|&y| {
         let off = y * row_bytes;
         prev_bytes[off..off + row_bytes] != curr_bytes[off..off + row_bytes]
     })?;
 
-    let last_y = (first_y..h)
+    let last_y = (first_y..y1)
         .rev()
         .find(|&y| {
             let off = y * row_bytes;

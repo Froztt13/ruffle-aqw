@@ -5,16 +5,20 @@
 //! CPU with SIMD sparse strips and uploading only the changed row band to the presentation target.
 
 mod bitmap;
+mod dirty;
 mod filters;
 mod scene;
 mod shape;
 mod strip_cache;
 
+pub use dirty::{PartialRedrawStats, default_partial_redraw_enabled};
 pub use strip_cache::{DEFAULT_STRIP_CACHE_MB, StripCacheStats, default_strip_cache_bytes};
 
 use bitmap::{
     SoftwareSyncHandle, SoftwareTexture, as_software_texture, clamp_dims, compute_dirty_rows,
+    compute_dirty_rows_in_range,
 };
+use dirty::{DirtyPlan, DirtyTracker};
 use strip_cache::StripCache;
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
@@ -93,6 +97,10 @@ pub struct SoftwareRenderBackend<T: SoftwareTarget> {
     offscreen_ctx: Option<RenderContext>,
     /// Cross-frame sparse-strip cache for static and translating Flash vector shapes.
     strip_cache: StripCache,
+    /// Cross-frame dirty-rectangle tracker for clean-frame skips and partial redraws.
+    dirty_tracker: DirtyTracker,
+    /// Reusable scratch pixmap sized to the current frame's dirty rect.
+    partial_pixmap: Option<Pixmap>,
 }
 
 impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
@@ -116,13 +124,16 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
         let (w, h) = safe_viewport_u16(viewport_dimensions.width, viewport_dimensions.height);
         target.resize(u32::from(w), u32::from(h));
 
+        let partial_redraw = default_partial_redraw_enabled();
+
         tracing::info!(
-            "SoftwareRenderBackend (vello_cpu): {}x{}, {} raster threads, SIMD {:?}, strip_cache={} MB",
+            "SoftwareRenderBackend (vello_cpu): {}x{}, {} raster threads, SIMD {:?}, strip_cache={} MB, partial_redraw={}",
             w,
             h,
             if num_threads == 0 { 1 } else { num_threads },
             level,
-            strip_cache_bytes / (1024 * 1024)
+            strip_cache_bytes / (1024 * 1024),
+            partial_redraw
         );
 
         Self {
@@ -140,11 +151,24 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
             prev_framebuffer: None,
             offscreen_ctx: None,
             strip_cache: StripCache::new(level, strip_cache_bytes),
+            dirty_tracker: DirtyTracker::new(partial_redraw),
+            partial_pixmap: None,
         }
     }
 
     pub fn strip_cache_stats(&self) -> StripCacheStats {
         self.strip_cache.stats()
+    }
+
+    pub fn partial_redraw_stats(&self) -> PartialRedrawStats {
+        self.dirty_tracker.stats()
+    }
+
+    pub fn set_partial_redraw_enabled(&mut self, enabled: bool) {
+        self.dirty_tracker.set_enabled(enabled);
+        if !enabled {
+            self.partial_pixmap = None;
+        }
     }
 
     pub fn target(&self) -> &T {
@@ -155,11 +179,13 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
         &mut self.target
     }
 
-    /// Releases reusable scratch buffers (offscreen context, previous-frame diff buffer, and
-    /// cross-frame strip cache) when the host triggers a memory trim.
+    /// Releases reusable scratch buffers (offscreen context, previous-frame diff buffer,
+    /// partial redraw scratch buffer, and cross-frame strip cache) when the host triggers a memory trim.
     pub fn trim_memory(&mut self) {
         self.offscreen_ctx = None;
         self.prev_framebuffer = None;
+        self.partial_pixmap = None;
+        self.dirty_tracker.invalidate();
         self.strip_cache.clear();
     }
 
@@ -198,9 +224,10 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
             offscreen.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         }
 
-        let mut exec = SceneExecutor::new(offscreen, &mut self.resources, None, aliasing_threshold);
+        let mut exec =
+            SceneExecutor::new(offscreen, &mut self.resources, None, aliasing_threshold, None);
         commands.execute(&mut exec);
-        exec.finish();
+        let _ = exec.finish();
 
         offscreen.flush();
         offscreen.render_with(
@@ -267,6 +294,8 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
             self.ctx.reset_and_resize(w, h);
             self.framebuffer = Pixmap::new(w, h);
             self.prev_framebuffer = None;
+            self.partial_pixmap = None;
+            self.dirty_tracker.invalidate();
         }
     }
 
@@ -355,45 +384,127 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
             return;
         }
 
+        let plan = self.dirty_tracker.plan_frame(
+            w,
+            h,
+            clear,
+            self.quality,
+            &commands,
+            self.prev_framebuffer.is_some(),
+        );
+        if matches!(plan, DirtyPlan::Clean) {
+            return;
+        }
+
         let aliasing_threshold = aliasing_threshold_for_quality(self.quality);
         self.ctx.reset();
         self.ctx.set_aliasing_threshold(aliasing_threshold);
         self.strip_cache.begin_frame();
 
-        if clear.a > 0 {
-            self.ctx.set_transform(Affine::IDENTITY);
-            self.ctx.set_paint(raw_color_to_alpha_color(clear));
-            self.ctx
-                .fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
-        }
+        let dirty_rows = match plan {
+            DirtyPlan::Clean => unreachable!(),
+            DirtyPlan::Partial(dirty) => {
+                if clear.a > 0 {
+                    self.ctx.set_transform(Affine::IDENTITY);
+                    self.ctx.set_paint(raw_color_to_alpha_color(clear));
+                    self.ctx.fill_rect(&Rect::new(
+                        f64::from(dirty.x0),
+                        f64::from(dirty.y0),
+                        f64::from(dirty.x1),
+                        f64::from(dirty.y1),
+                    ));
+                }
 
-        let mut exec = SceneExecutor::new(
-            &mut self.ctx,
-            &mut self.resources,
-            Some(&mut self.strip_cache),
-            aliasing_threshold,
-        );
-        commands.execute(&mut exec);
-        exec.finish();
+                let mut exec = SceneExecutor::new(
+                    &mut self.ctx,
+                    &mut self.resources,
+                    Some(&mut self.strip_cache),
+                    aliasing_threshold,
+                    Some(dirty),
+                );
+                commands.execute(&mut exec);
+                let culled = exec.finish();
+                self.dirty_tracker.record_culled_draws(culled);
 
-        self.ctx.flush();
-        self.ctx.render_with(
-            &mut self.framebuffer,
-            &mut self.resources,
-            RasterizerSettings {
-                render_mode: RenderMode::OptimizeSpeed,
-                target_init: TargetInit::Clear(AlphaColor::<Srgb>::TRANSPARENT),
-                ..Default::default()
-            },
-        );
-        self.strip_cache.end_frame();
+                self.ctx.flush();
+                let pw = dirty.width();
+                let ph = dirty.height();
+                let partial = match &mut self.partial_pixmap {
+                    Some(p) if p.width() == pw && p.height() == ph => p,
+                    slot => slot.insert(Pixmap::new(pw, ph)),
+                };
+                self.ctx.render_with(
+                    &mut *partial,
+                    &mut self.resources,
+                    RasterizerSettings {
+                        render_mode: RenderMode::OptimizeSpeed,
+                        target_init: TargetInit::Clear(AlphaColor::<Srgb>::TRANSPARENT),
+                        offset: (-i32::from(dirty.x0), -i32::from(dirty.y0)),
+                        ..Default::default()
+                    },
+                );
+                self.strip_cache.end_frame();
 
-        let dirty = match &self.prev_framebuffer {
-            Some(prev) => compute_dirty_rows(prev, &self.framebuffer),
-            None => Some((0, u32::from(h))),
+                let dst_stride = usize::from(w) * 4;
+                let src_stride = usize::from(pw) * 4;
+                let src_bytes = partial.data_as_u8_slice();
+                let dst_bytes = self.framebuffer.data_as_u8_slice_mut();
+                let dst_x_off = usize::from(dirty.x0) * 4;
+                for row in 0..usize::from(ph) {
+                    let src_off = row * src_stride;
+                    let dst_off = (usize::from(dirty.y0) + row) * dst_stride + dst_x_off;
+                    dst_bytes[dst_off..dst_off + src_stride]
+                        .copy_from_slice(&src_bytes[src_off..src_off + src_stride]);
+                }
+
+                match &self.prev_framebuffer {
+                    Some(prev) => compute_dirty_rows_in_range(
+                        prev,
+                        &self.framebuffer,
+                        usize::from(dirty.y0),
+                        usize::from(dirty.y1),
+                    ),
+                    None => Some((0, u32::from(h))),
+                }
+            }
+            DirtyPlan::Full => {
+                if clear.a > 0 {
+                    self.ctx.set_transform(Affine::IDENTITY);
+                    self.ctx.set_paint(raw_color_to_alpha_color(clear));
+                    self.ctx
+                        .fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+                }
+
+                let mut exec = SceneExecutor::new(
+                    &mut self.ctx,
+                    &mut self.resources,
+                    Some(&mut self.strip_cache),
+                    aliasing_threshold,
+                    None,
+                );
+                commands.execute(&mut exec);
+                let _ = exec.finish();
+
+                self.ctx.flush();
+                self.ctx.render_with(
+                    &mut self.framebuffer,
+                    &mut self.resources,
+                    RasterizerSettings {
+                        render_mode: RenderMode::OptimizeSpeed,
+                        target_init: TargetInit::Clear(AlphaColor::<Srgb>::TRANSPARENT),
+                        ..Default::default()
+                    },
+                );
+                self.strip_cache.end_frame();
+
+                match &self.prev_framebuffer {
+                    Some(prev) => compute_dirty_rows(prev, &self.framebuffer),
+                    None => Some((0, u32::from(h))),
+                }
+            }
         };
 
-        if let Some((y_offset, rows_height)) = dirty {
+        if let Some((y_offset, rows_height)) = dirty_rows {
             let row_bytes = usize::from(w) * 4;
             let start = (y_offset as usize) * row_bytes;
             let end = start + (rows_height as usize) * row_bytes;
@@ -460,8 +571,9 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
         } else {
             0.0
         };
+        let pr = self.dirty_tracker.stats();
         Cow::Owned(format!(
-            "Renderer: vello_cpu software ({} threads, SIMD {:?})\nViewport: {}x{} (scale {:.2})\nStrip cache: {} hits / {} misses ({:.1}% hit), {} entries ({:.1} / {:.1} MB)",
+            "Renderer: vello_cpu software ({} threads, SIMD {:?})\nViewport: {}x{} (scale {:.2})\nStrip cache: {} hits / {} misses ({:.1}% hit), {} entries ({:.1} / {:.1} MB)\nPartial redraw: {} (clean={}, partial={}, full={}, culled={})",
             threads,
             self.settings.level,
             self.viewport_dimensions.width,
@@ -473,6 +585,15 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
             sc.entries,
             sc.cached_bytes as f64 / (1024.0 * 1024.0),
             sc.max_bytes as f64 / (1024.0 * 1024.0),
+            if self.dirty_tracker.is_enabled() {
+                "on"
+            } else {
+                "off"
+            },
+            pr.clean_frames,
+            pr.partial_frames,
+            pr.full_frames,
+            pr.culled_draws,
         ))
     }
 
@@ -975,12 +1096,14 @@ mod tests {
                 num_threads,
                 16 * 1024 * 1024,
             );
+            cached.set_partial_redraw_enabled(false);
             let mut uncached = SoftwareRenderBackend::new_with_config(
                 RecordingTarget::default(),
                 dims,
                 num_threads,
                 0,
             );
+            uncached.set_partial_redraw_enabled(false);
 
             let shape_c = register_rich_vector_shape(&mut cached);
             let shape_u = register_rich_vector_shape(&mut uncached);
@@ -1060,12 +1183,14 @@ mod tests {
                 num_threads,
                 16 * 1024 * 1024,
             );
+            cached.set_partial_redraw_enabled(false);
             let mut uncached = SoftwareRenderBackend::new_with_config(
                 RecordingTarget::default(),
                 dims,
                 num_threads,
                 0,
             );
+            uncached.set_partial_redraw_enabled(false);
 
             let shape_c = register_rich_vector_shape(&mut cached);
             let shape_u = register_rich_vector_shape(&mut uncached);
@@ -1126,12 +1251,14 @@ mod tests {
             0,
             16 * 1024 * 1024,
         );
+        cached.set_partial_redraw_enabled(false);
         let mut uncached = SoftwareRenderBackend::new_with_config(
             RecordingTarget::default(),
             dims,
             0,
             0,
         );
+        uncached.set_partial_redraw_enabled(false);
 
         let shape_c = register_rich_vector_shape(&mut cached);
         let shape_u = register_rich_vector_shape(&mut uncached);
@@ -1202,12 +1329,14 @@ mod tests {
             0,
             16 * 1024 * 1024,
         );
+        cached.set_partial_redraw_enabled(false);
         let mut uncached = SoftwareRenderBackend::new_with_config(
             RecordingTarget::default(),
             dims,
             0,
             0,
         );
+        uncached.set_partial_redraw_enabled(false);
 
         let shape_c = register_rich_vector_shape(&mut cached);
         let shape_u = register_rich_vector_shape(&mut uncached);
@@ -1312,5 +1441,344 @@ mod tests {
         let after_trim = backend.strip_cache_stats();
         assert_eq!(after_trim.entries, 0);
         assert_eq!(after_trim.cached_bytes, 0);
+    }
+
+    #[test]
+    fn partial_redraw_clean_frame_skips_rasterization_and_upload() {
+        let dims = ViewportDimensions {
+            width: 96,
+            height: 96,
+            scale_factor: 1.0,
+        };
+        let mut backend = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            16 * 1024 * 1024,
+        );
+        backend.set_partial_redraw_enabled(true);
+        let shape = register_rich_vector_shape(&mut backend);
+
+        let build_scene = |s: &ShapeHandle| {
+            let mut cmds = CommandList::new();
+            cmds.draw_rect(
+                Color::from_rgba(0xFF_22_33_44),
+                Matrix::create_box(96.0, 96.0, Twips::ZERO, Twips::ZERO),
+            );
+            cmds.render_shape(
+                s.clone(),
+                Transform {
+                    matrix: Matrix::translate(Twips::from_pixels(48.0), Twips::from_pixels(48.0)),
+                    ..Default::default()
+                },
+            );
+            cmds
+        };
+
+        backend.submit_frame(Color::BLACK, build_scene(&shape), Vec::new());
+        assert_eq!(backend.target().uploads.len(), 1);
+        assert_eq!(backend.partial_redraw_stats().full_frames, 1);
+        assert_eq!(backend.partial_redraw_stats().clean_frames, 0);
+        let misses_after_f1 = backend.strip_cache_stats().misses;
+
+        // Frame 2: identical scene -> DirtyPlan::Clean (0 rasterization, 0 strip lookups, 0 uploads).
+        backend.submit_frame(Color::BLACK, build_scene(&shape), Vec::new());
+        assert_eq!(backend.target().uploads.len(), 1);
+        assert_eq!(backend.partial_redraw_stats().clean_frames, 1);
+        assert_eq!(backend.strip_cache_stats().hits, 0);
+        assert_eq!(backend.strip_cache_stats().misses, misses_after_f1);
+    }
+
+    #[test]
+    fn partial_redraw_pixel_parity_single_and_multithreaded() {
+        let dims = ViewportDimensions {
+            width: 160,
+            height: 120,
+            scale_factor: 1.0,
+        };
+
+        for num_threads in [0u16, 2u16] {
+            let mut partial = SoftwareRenderBackend::new_with_config(
+                RecordingTarget::default(),
+                dims,
+                num_threads,
+                16 * 1024 * 1024,
+            );
+            partial.set_partial_redraw_enabled(true);
+
+            let mut reference = SoftwareRenderBackend::new_with_config(
+                RecordingTarget::default(),
+                dims,
+                num_threads,
+                0,
+            );
+            reference.set_partial_redraw_enabled(false);
+
+            let shape_p = register_rich_vector_shape(&mut partial);
+            let shape_r = register_rich_vector_shape(&mut reference);
+
+            let build_scene = |shape: &ShapeHandle, mover_x: f64, mover_y: f64| {
+                let mut cmds = CommandList::new();
+                // Static full-screen backdrop
+                cmds.draw_rect(
+                    Color::from_rgba(0xFF_18_20_2C),
+                    Matrix::create_box(160.0, 120.0, Twips::ZERO, Twips::ZERO),
+                );
+                // 4 static HUD corner widgets (far from the center mover -> culled on partial redraw)
+                for (cx, cy) in [(14.0, 14.0), (146.0, 14.0), (14.0, 106.0), (146.0, 106.0)] {
+                    cmds.render_shape(
+                        shape.clone(),
+                        Transform {
+                            matrix: Matrix {
+                                a: 0.5,
+                                d: 0.5,
+                                tx: Twips::from_pixels(cx),
+                                ty: Twips::from_pixels(cy),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+                // Moving rich curved + gradient + stroked shape in the center
+                cmds.render_shape(
+                    shape.clone(),
+                    Transform {
+                        matrix: Matrix {
+                            a: 1.05,
+                            b: 0.08,
+                            c: -0.05,
+                            d: 0.95,
+                            tx: Twips::from_pixels(mover_x),
+                            ty: Twips::from_pixels(mover_y),
+                        },
+                        ..Default::default()
+                    },
+                );
+                cmds
+            };
+
+            // Frame 1: full redraw
+            partial.submit_frame(Color::BLACK, build_scene(&shape_p, 72.5, 58.25), Vec::new());
+            reference.submit_frame(Color::BLACK, build_scene(&shape_r, 72.5, 58.25), Vec::new());
+            assert_eq!(
+                partial.framebuffer.data_as_u8_slice(),
+                reference.framebuffer.data_as_u8_slice(),
+                "frame 1 parity failed (threads={num_threads})"
+            );
+
+            // Frame 2 & 3: move only the center shape -> partial redraw + culled corner shapes!
+            for (step, (mx, my)) in [(84.25, 62.75), (68.0, 54.0)].into_iter().enumerate() {
+                partial.submit_frame(Color::BLACK, build_scene(&shape_p, mx, my), Vec::new());
+                reference.submit_frame(Color::BLACK, build_scene(&shape_r, mx, my), Vec::new());
+                assert_eq!(
+                    partial.framebuffer.data_as_u8_slice(),
+                    reference.framebuffer.data_as_u8_slice(),
+                    "partial frame {} parity failed (threads={num_threads})",
+                    step + 2
+                );
+            }
+
+            let stats = partial.partial_redraw_stats();
+            assert_eq!(stats.full_frames, 1);
+            assert_eq!(stats.partial_frames, 2);
+            assert!(
+                stats.culled_draws >= 8,
+                "expected 4 corner shapes culled per partial frame, got {} (threads={num_threads})",
+                stats.culled_draws
+            );
+        }
+    }
+
+    #[test]
+    fn partial_redraw_detects_in_place_bitmap_mutation() {
+        let dims = ViewportDimensions {
+            width: 96,
+            height: 96,
+            scale_factor: 1.0,
+        };
+        let mut partial = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            16 * 1024 * 1024,
+        );
+        partial.set_partial_redraw_enabled(true);
+
+        let mut reference = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            0,
+        );
+        reference.set_partial_redraw_enabled(false);
+
+        let bmp_red = Bitmap::new(8, 8, BitmapFormat::Rgba, [255, 0, 0, 255].repeat(64));
+        let h_p = partial.register_bitmap(bmp_red.clone()).unwrap();
+        let h_r = reference.register_bitmap(bmp_red).unwrap();
+
+        let build_cmds = |handle: &BitmapHandle| {
+            let mut cmds = CommandList::new();
+            cmds.draw_rect(
+                Color::from_rgba(0xFF_10_10_10),
+                Matrix::create_box(96.0, 96.0, Twips::ZERO, Twips::ZERO),
+            );
+            cmds.render_bitmap(
+                handle.clone(),
+                Transform {
+                    matrix: Matrix::translate(Twips::from_pixels(40.0), Twips::from_pixels(40.0)),
+                    ..Default::default()
+                },
+                false,
+                PixelSnapping::Never,
+                PixelRegion::for_whole_size(8, 8),
+            );
+            cmds
+        };
+
+        partial.submit_frame(Color::BLACK, build_cmds(&h_p), Vec::new());
+        reference.submit_frame(Color::BLACK, build_cmds(&h_r), Vec::new());
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice()
+        );
+
+        // Mutate the bitmap in place via update_texture while submitting the exact same CommandList.
+        let bmp_green = Bitmap::new(8, 8, BitmapFormat::Rgba, [0, 255, 0, 255].repeat(64));
+        partial
+            .update_texture(&h_p, bmp_green.clone(), PixelRegion::for_whole_size(8, 8))
+            .unwrap();
+        reference
+            .update_texture(&h_r, bmp_green, PixelRegion::for_whole_size(8, 8))
+            .unwrap();
+
+        partial.submit_frame(Color::BLACK, build_cmds(&h_p), Vec::new());
+        reference.submit_frame(Color::BLACK, build_cmds(&h_r), Vec::new());
+        assert_eq!(partial.partial_redraw_stats().partial_frames, 1);
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice(),
+            "in-place bitmap update must invalidate fingerprint and match reference"
+        );
+
+        // Mutate again via render_offscreen (BitmapData.draw).
+        let mut draw_blue = CommandList::new();
+        draw_blue.draw_rect(
+            Color::BLUE,
+            Matrix::create_box(4.0, 4.0, Twips::from_pixels(2.0), Twips::from_pixels(2.0)),
+        );
+        let _ = partial.render_offscreen(
+            h_p.clone(),
+            draw_blue.clone(),
+            StageQuality::High,
+            PixelRegion::for_whole_size(8, 8),
+        );
+        let _ = reference.render_offscreen(
+            h_r.clone(),
+            draw_blue,
+            StageQuality::High,
+            PixelRegion::for_whole_size(8, 8),
+        );
+
+        partial.submit_frame(Color::BLACK, build_cmds(&h_p), Vec::new());
+        reference.submit_frame(Color::BLACK, build_cmds(&h_r), Vec::new());
+        assert_eq!(partial.partial_redraw_stats().partial_frames, 2);
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice(),
+            "render_offscreen mutation must invalidate fingerprint and match reference"
+        );
+    }
+
+    #[test]
+    fn partial_redraw_handles_vector_masks_clear_change_and_resize() {
+        let dims = ViewportDimensions {
+            width: 128,
+            height: 128,
+            scale_factor: 1.0,
+        };
+        let mut partial = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            16 * 1024 * 1024,
+        );
+        partial.set_partial_redraw_enabled(true);
+
+        let mut reference = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            0,
+        );
+        reference.set_partial_redraw_enabled(false);
+
+        let build_masked = |mask_x: f64| {
+            let mut cmds = CommandList::new();
+            // Static corner box outside mask area
+            cmds.draw_rect(
+                Color::BLUE,
+                Matrix::create_box(16.0, 16.0, Twips::from_pixels(4.0), Twips::from_pixels(4.0)),
+            );
+            // Localized vector mask block in lower-right quadrant
+            cmds.push_mask();
+            cmds.draw_rect(
+                Color::WHITE,
+                Matrix::create_box(20.0, 20.0, Twips::from_pixels(mask_x), Twips::from_pixels(64.0)),
+            );
+            cmds.activate_mask();
+            cmds.draw_rect(
+                Color::GREEN,
+                Matrix::create_box(60.0, 32.0, Twips::from_pixels(50.0), Twips::from_pixels(58.0)),
+            );
+            cmds.deactivate_mask();
+            cmds.draw_rect(
+                Color::WHITE,
+                Matrix::create_box(20.0, 20.0, Twips::from_pixels(mask_x), Twips::from_pixels(64.0)),
+            );
+            cmds.pop_mask();
+            cmds
+        };
+
+        partial.submit_frame(Color::BLACK, build_masked(60.0), Vec::new());
+        reference.submit_frame(Color::BLACK, build_masked(60.0), Vec::new());
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice()
+        );
+
+        // Shift mask within lower-right quadrant -> partial redraw, exact pixel parity.
+        partial.submit_frame(Color::BLACK, build_masked(76.0), Vec::new());
+        reference.submit_frame(Color::BLACK, build_masked(76.0), Vec::new());
+        assert_eq!(partial.partial_redraw_stats().partial_frames, 1);
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice()
+        );
+
+        // Change clear color -> forces full redraw.
+        partial.submit_frame(Color::RED, build_masked(76.0), Vec::new());
+        reference.submit_frame(Color::RED, build_masked(76.0), Vec::new());
+        assert_eq!(partial.partial_redraw_stats().full_frames, 2);
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice()
+        );
+
+        // Viewport resize -> invalidates tracker and forces full redraw.
+        let resized = ViewportDimensions {
+            width: 96,
+            height: 96,
+            scale_factor: 1.0,
+        };
+        partial.set_viewport_dimensions(resized);
+        reference.set_viewport_dimensions(resized);
+        partial.submit_frame(Color::RED, build_masked(60.0), Vec::new());
+        reference.submit_frame(Color::RED, build_masked(60.0), Vec::new());
+        assert_eq!(partial.partial_redraw_stats().full_frames, 3);
+        assert_eq!(
+            partial.framebuffer.data_as_u8_slice(),
+            reference.framebuffer.data_as_u8_slice()
+        );
     }
 }

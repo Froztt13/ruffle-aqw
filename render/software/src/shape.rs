@@ -3,6 +3,7 @@ use ruffle_render::bitmap::{BitmapHandle, BitmapSource};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
 use std::any::Any;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use swf::{
     Color, ColorTransform, FillStyle, GradientInterpolation, GradientSpread, LineCapStyle,
@@ -24,6 +25,15 @@ static NEXT_SHAPE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct SoftwareShape {
     pub id: u64,
     pub draws: Vec<SoftwareDraw>,
+    /// Conservative local-space union of all draw bounding boxes (for dirty-rect tracking).
+    pub overall_bbox: Option<Rect>,
+    /// Max local-space stroke half-width expansion (for scaling strokes).
+    pub max_local_stroke_pad: f64,
+    /// Max device-space stroke half-width expansion (for hairlines / non-scaling strokes).
+    pub max_device_stroke_pad: f64,
+    /// Referenced bitmap handles inside fill/stroke styles so in-place bitmap mutations
+    /// invalidate dirty-rect fingerprints automatically.
+    pub bitmap_handles: Vec<BitmapHandle>,
 }
 
 impl ShapeHandleImpl for SoftwareShape {}
@@ -241,8 +251,56 @@ pub fn compile_shape(
         }
     }
 
+    let mut overall_bbox: Option<Rect> = None;
+    let mut max_local_stroke_pad = 0.0f64;
+    let mut max_device_stroke_pad = 0.0f64;
+    let mut bitmap_handles: Vec<BitmapHandle> = Vec::new();
+    for draw in &draws {
+        let (bbox, style) = match draw {
+            SoftwareDraw::Fill { bbox, style, .. } => (*bbox, style),
+            SoftwareDraw::Stroke {
+                bbox,
+                width_px,
+                join,
+                miter_limit,
+                scale_x,
+                scale_y,
+                style,
+                ..
+            } => {
+                let miter = if *join == Join::Miter {
+                    miter_limit.clamp(1.5, 8.0)
+                } else {
+                    1.5
+                };
+                let half = width_px.max(MIN_SCREEN_STROKE_PX) * 0.5 * miter;
+                if *scale_x && *scale_y && *width_px > 0.0 {
+                    max_local_stroke_pad = max_local_stroke_pad.max(width_px * 0.5 * miter);
+                }
+                max_device_stroke_pad = max_device_stroke_pad.max(half);
+                (*bbox, style)
+            }
+        };
+        overall_bbox = Some(match overall_bbox {
+            Some(acc) => acc.union(bbox),
+            None => bbox,
+        });
+        if let SoftwareFillStyle::Bitmap { handle, .. } = style
+            && !bitmap_handles.iter().any(|h| Arc::ptr_eq(&h.0, &handle.0))
+        {
+            bitmap_handles.push(handle.clone());
+        }
+    }
+
     let id = NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed);
-    SoftwareShape { id, draws }
+    SoftwareShape {
+        id,
+        draws,
+        overall_bbox,
+        max_local_stroke_pad,
+        max_device_stroke_pad,
+        bitmap_handles,
+    }
 }
 
 fn convert_fill_style(
