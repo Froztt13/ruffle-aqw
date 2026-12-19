@@ -1,0 +1,20 @@
+[package]
+name = "ruffle_render_software"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ruffle_render = { path = ".." }
+swf = { path = "../../swf" }
+tracing = { workspace = true }
+# Use vello_cpu 0.4 (semver-disjoint from epaint 0.36's vello_cpu 0.1) so enabling
+# `multithreading` here does not unify into epaint's single-threaded glyph rasterizer.
+vello_common = { version = "0.4.0", default-features = false, features = ["std", "multithreading"] }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
