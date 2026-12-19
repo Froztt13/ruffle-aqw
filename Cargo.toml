@@ -227,3 +227,5 @@ lyon_path = { path = "patches/lyon_path" }
 lyon_algorithms = { path = "patches/lyon_algorithms" }
 # AQW build: a frame without a staging buffer skips egui's meshes instead of panicking.
 egui-wgpu = { path = "patches/egui-wgpu" }
+# AQW build: expose pre-rasterized strip replay (`fill_cached_strips`) for cross-frame strip caching.
+vello_cpu = { path = "patches/vello_cpu" }

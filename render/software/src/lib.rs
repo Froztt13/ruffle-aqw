@@ -8,10 +8,14 @@ mod bitmap;
 mod filters;
 mod scene;
 mod shape;
+mod strip_cache;
+
+pub use strip_cache::{DEFAULT_STRIP_CACHE_MB, StripCacheStats, default_strip_cache_bytes};
 
 use bitmap::{
     SoftwareSyncHandle, SoftwareTexture, as_software_texture, clamp_dims, compute_dirty_rows,
 };
+use strip_cache::StripCache;
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ViewportDimensions,
@@ -87,22 +91,38 @@ pub struct SoftwareRenderBackend<T: SoftwareTarget> {
     prev_framebuffer: Option<Pixmap>,
     /// Reusable single-threaded offscreen context for `cacheAsBitmap` & `BitmapData.draw`.
     offscreen_ctx: Option<RenderContext>,
+    /// Cross-frame sparse-strip cache for static and translating Flash vector shapes.
+    strip_cache: StripCache,
 }
 
 impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
-    pub fn new(mut target: T, viewport_dimensions: ViewportDimensions) -> Self {
+    pub fn new(target: T, viewport_dimensions: ViewportDimensions) -> Self {
+        Self::new_with_config(
+            target,
+            viewport_dimensions,
+            default_raster_threads(),
+            default_strip_cache_bytes(),
+        )
+    }
+
+    pub fn new_with_config(
+        mut target: T,
+        viewport_dimensions: ViewportDimensions,
+        num_threads: u16,
+        strip_cache_bytes: usize,
+    ) -> Self {
         let level = Level::try_detect().unwrap_or(Level::baseline());
-        let num_threads = default_raster_threads();
         let settings = RenderSettings { level, num_threads };
         let (w, h) = safe_viewport_u16(viewport_dimensions.width, viewport_dimensions.height);
         target.resize(u32::from(w), u32::from(h));
 
         tracing::info!(
-            "SoftwareRenderBackend (vello_cpu): {}x{}, {} raster threads, SIMD {:?}",
+            "SoftwareRenderBackend (vello_cpu): {}x{}, {} raster threads, SIMD {:?}, strip_cache={} MB",
             w,
             h,
             if num_threads == 0 { 1 } else { num_threads },
-            level
+            level,
+            strip_cache_bytes / (1024 * 1024)
         );
 
         Self {
@@ -119,7 +139,12 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
             framebuffer: Pixmap::new(w, h),
             prev_framebuffer: None,
             offscreen_ctx: None,
+            strip_cache: StripCache::new(level, strip_cache_bytes),
         }
+    }
+
+    pub fn strip_cache_stats(&self) -> StripCacheStats {
+        self.strip_cache.stats()
     }
 
     pub fn target(&self) -> &T {
@@ -130,11 +155,12 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
         &mut self.target
     }
 
-    /// Releases reusable scratch buffers (offscreen context and previous-frame diff buffer)
-    /// when the host triggers a memory trim.
+    /// Releases reusable scratch buffers (offscreen context, previous-frame diff buffer, and
+    /// cross-frame strip cache) when the host triggers a memory trim.
     pub fn trim_memory(&mut self) {
         self.offscreen_ctx = None;
         self.prev_framebuffer = None;
+        self.strip_cache.clear();
     }
 
     fn render_commands_to_pixmap(
@@ -161,7 +187,8 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
         } else {
             offscreen.reset();
         }
-        offscreen.set_aliasing_threshold(aliasing_threshold_for_quality(quality));
+        let aliasing_threshold = aliasing_threshold_for_quality(quality);
+        offscreen.set_aliasing_threshold(aliasing_threshold);
 
         if let Some(color) = clear
             && color.a > 0
@@ -171,7 +198,7 @@ impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
             offscreen.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         }
 
-        let mut exec = SceneExecutor::new(offscreen, &mut self.resources);
+        let mut exec = SceneExecutor::new(offscreen, &mut self.resources, None, aliasing_threshold);
         commands.execute(&mut exec);
         exec.finish();
 
@@ -328,9 +355,10 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
             return;
         }
 
+        let aliasing_threshold = aliasing_threshold_for_quality(self.quality);
         self.ctx.reset();
-        self.ctx
-            .set_aliasing_threshold(aliasing_threshold_for_quality(self.quality));
+        self.ctx.set_aliasing_threshold(aliasing_threshold);
+        self.strip_cache.begin_frame();
 
         if clear.a > 0 {
             self.ctx.set_transform(Affine::IDENTITY);
@@ -339,7 +367,12 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
                 .fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         }
 
-        let mut exec = SceneExecutor::new(&mut self.ctx, &mut self.resources);
+        let mut exec = SceneExecutor::new(
+            &mut self.ctx,
+            &mut self.resources,
+            Some(&mut self.strip_cache),
+            aliasing_threshold,
+        );
         commands.execute(&mut exec);
         exec.finish();
 
@@ -353,6 +386,7 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
                 ..Default::default()
             },
         );
+        self.strip_cache.end_frame();
 
         let dirty = match &self.prev_framebuffer {
             Some(prev) => compute_dirty_rows(prev, &self.framebuffer),
@@ -419,13 +453,26 @@ impl<T: SoftwareTarget + 'static> RenderBackend for SoftwareRenderBackend<T> {
         } else {
             self.settings.num_threads
         };
+        let sc = self.strip_cache.stats();
+        let total = sc.hits + sc.misses;
+        let hit_pct = if total > 0 {
+            (sc.hits as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
         Cow::Owned(format!(
-            "Renderer: vello_cpu software ({} threads, SIMD {:?})\nViewport: {}x{} (scale {:.2})",
+            "Renderer: vello_cpu software ({} threads, SIMD {:?})\nViewport: {}x{} (scale {:.2})\nStrip cache: {} hits / {} misses ({:.1}% hit), {} entries ({:.1} / {:.1} MB)",
             threads,
             self.settings.level,
             self.viewport_dimensions.width,
             self.viewport_dimensions.height,
             self.viewport_dimensions.scale_factor,
+            sc.hits,
+            sc.misses,
+            hit_pct,
+            sc.entries,
+            sc.cached_bytes as f64 / (1024.0 * 1024.0),
+            sc.max_bytes as f64 / (1024.0 * 1024.0),
         ))
     }
 
@@ -809,5 +856,461 @@ mod tests {
             .unwrap();
         let alphas2: Vec<u8> = out2.chunks_exact(4).map(|p| p[3]).collect();
         assert_eq!(alphas2, vec![0, 64, 128, 64, 0]);
+    }
+
+    fn make_empty_bitmap_source() -> impl BitmapSource {
+        use ruffle_render::bitmap::BitmapSize;
+        struct EmptyBitmapSource;
+        impl BitmapSource for EmptyBitmapSource {
+            fn bitmap_size(&self, _id: u16) -> Option<BitmapSize> {
+                None
+            }
+            fn bitmap_handle(
+                &self,
+                _id: u16,
+                _renderer: &mut dyn RenderBackend,
+            ) -> Option<BitmapHandle> {
+                None
+            }
+        }
+        EmptyBitmapSource
+    }
+
+    fn register_rich_vector_shape<T: SoftwareTarget + 'static>(
+        backend: &mut SoftwareRenderBackend<T>,
+    ) -> ShapeHandle {
+        use ruffle_render::shape_utils::{DrawCommand, DrawPath, FillRule};
+
+        let gradient_fill = swf::FillStyle::LinearGradient(swf::Gradient {
+            matrix: swf::Matrix {
+                a: swf::Fixed16::from_f32(0.02),
+                d: swf::Fixed16::from_f32(0.02),
+                ..Default::default()
+            },
+            spread: swf::GradientSpread::Pad,
+            interpolation: swf::GradientInterpolation::Rgb,
+            records: vec![
+                swf::GradientRecord {
+                    ratio: 0,
+                    color: Color::from_rgba(0xFF_33_88_FF),
+                },
+                swf::GradientRecord {
+                    ratio: 255,
+                    color: Color::from_rgba(0xFF_EE_AA_22),
+                },
+            ],
+        });
+        let hairline_style = swf::LineStyle::new()
+            .with_width(Twips::new(1))
+            .with_color(Color::from_rgba(0xFF_11_22_33));
+        let thick_style = swf::LineStyle::new()
+            .with_width(Twips::from_pixels(2.5))
+            .with_color(Color::from_rgba(0xCC_22_DD_66));
+
+        // Curved shield shape spanning negative and positive local coordinates.
+        let shape = DistilledShape {
+            paths: vec![
+                DrawPath::Fill {
+                    style: &gradient_fill,
+                    winding_rule: FillRule::NonZero,
+                    commands: vec![
+                        DrawCommand::MoveTo(swf::Point::from_pixels(-10.0, -8.0)),
+                        DrawCommand::QuadraticCurveTo {
+                            control: swf::Point::from_pixels(0.0, -14.0),
+                            anchor: swf::Point::from_pixels(10.0, -8.0),
+                        },
+                        DrawCommand::LineTo(swf::Point::from_pixels(8.0, 9.0)),
+                        DrawCommand::QuadraticCurveTo {
+                            control: swf::Point::from_pixels(0.0, 14.0),
+                            anchor: swf::Point::from_pixels(-8.0, 9.0),
+                        },
+                        DrawCommand::LineTo(swf::Point::from_pixels(-10.0, -8.0)),
+                    ],
+                },
+                DrawPath::Stroke {
+                    style: &hairline_style,
+                    is_closed: true,
+                    commands: vec![
+                        DrawCommand::MoveTo(swf::Point::from_pixels(-10.0, -8.0)),
+                        DrawCommand::QuadraticCurveTo {
+                            control: swf::Point::from_pixels(0.0, -14.0),
+                            anchor: swf::Point::from_pixels(10.0, -8.0),
+                        },
+                        DrawCommand::LineTo(swf::Point::from_pixels(8.0, 9.0)),
+                        DrawCommand::LineTo(swf::Point::from_pixels(-8.0, 9.0)),
+                    ],
+                },
+                DrawPath::Stroke {
+                    style: &thick_style,
+                    is_closed: false,
+                    commands: vec![
+                        DrawCommand::MoveTo(swf::Point::from_pixels(-6.0, 0.0)),
+                        DrawCommand::QuadraticCurveTo {
+                            control: swf::Point::from_pixels(0.0, 5.0),
+                            anchor: swf::Point::from_pixels(6.0, 0.0),
+                        },
+                    ],
+                },
+            ],
+            shape_bounds: swf::Rectangle::ZERO,
+            edge_bounds: swf::Rectangle::ZERO,
+            id: 42,
+        };
+        let empty = make_empty_bitmap_source();
+        backend.register_shape(shape, &empty)
+    }
+
+    #[test]
+    fn strip_cache_pixel_parity_single_and_multithreaded() {
+        let dims = ViewportDimensions {
+            width: 64,
+            height: 64,
+            scale_factor: 1.0,
+        };
+
+        for num_threads in [0u16, 2u16] {
+            let mut cached = SoftwareRenderBackend::new_with_config(
+                RecordingTarget::default(),
+                dims,
+                num_threads,
+                16 * 1024 * 1024,
+            );
+            let mut uncached = SoftwareRenderBackend::new_with_config(
+                RecordingTarget::default(),
+                dims,
+                num_threads,
+                0,
+            );
+
+            let shape_c = register_rich_vector_shape(&mut cached);
+            let shape_u = register_rich_vector_shape(&mut uncached);
+
+            let matrix = Matrix {
+                a: 1.15,
+                b: 0.12,
+                c: -0.08,
+                d: 1.05,
+                tx: Twips::from_pixels(30.35),
+                ty: Twips::from_pixels(31.75),
+            };
+            let ct1 = swf::ColorTransform {
+                r_multiply: swf::Fixed8::from_f32(0.85),
+                g_add: 20,
+                ..Default::default()
+            };
+
+            let render_once = |backend: &mut SoftwareRenderBackend<RecordingTarget>,
+                               shape: &ShapeHandle,
+                               ct: swf::ColorTransform|
+             -> Vec<u8> {
+                let mut cmds = CommandList::new();
+                cmds.render_shape(
+                    shape.clone(),
+                    Transform {
+                        matrix,
+                        color_transform: ct,
+                        ..Default::default()
+                    },
+                );
+                backend.submit_frame(Color::from_rgba(0xFF_18_1A_20), cmds, Vec::new());
+                backend.framebuffer.data_as_u8_slice().to_vec()
+            };
+
+            // Frame 1: cache miss + replay must be pixel-identical to uncached.
+            let px_c1 = render_once(&mut cached, &shape_c, ct1);
+            let px_u1 = render_once(&mut uncached, &shape_u, ct1);
+            assert_eq!(px_c1, px_u1, "frame 1 parity failed (threads={num_threads})");
+            assert_eq!(cached.strip_cache_stats().misses, 3);
+            assert_eq!(cached.strip_cache_stats().hits, 0);
+
+            // Frame 2: cache hit + replay must be pixel-identical.
+            let px_c2 = render_once(&mut cached, &shape_c, ct1);
+            let px_u2 = render_once(&mut uncached, &shape_u, ct1);
+            assert_eq!(px_c2, px_u2, "frame 2 parity failed (threads={num_threads})");
+            assert_eq!(cached.strip_cache_stats().misses, 3);
+            assert_eq!(cached.strip_cache_stats().hits, 3);
+
+            // Frame 3: different ColorTransform reuses the exact same cached strips!
+            let ct2 = swf::ColorTransform {
+                r_multiply: swf::Fixed8::from_f32(0.5),
+                b_add: 80,
+                a_multiply: swf::Fixed8::from_f32(0.75),
+                ..Default::default()
+            };
+            let px_c3 = render_once(&mut cached, &shape_c, ct2);
+            let px_u3 = render_once(&mut uncached, &shape_u, ct2);
+            assert_eq!(px_c3, px_u3, "frame 3 ColorTransform parity failed (threads={num_threads})");
+            assert_eq!(cached.strip_cache_stats().misses, 3);
+            assert_eq!(cached.strip_cache_stats().hits, 6);
+        }
+    }
+
+    #[test]
+    fn strip_cache_four_pixel_translation_hits_and_matches_uncached() {
+        let dims = ViewportDimensions {
+            width: 96,
+            height: 96,
+            scale_factor: 1.0,
+        };
+
+        for num_threads in [0u16, 2u16] {
+            let mut cached = SoftwareRenderBackend::new_with_config(
+                RecordingTarget::default(),
+                dims,
+                num_threads,
+                16 * 1024 * 1024,
+            );
+            let mut uncached = SoftwareRenderBackend::new_with_config(
+                RecordingTarget::default(),
+                dims,
+                num_threads,
+                0,
+            );
+
+            let shape_c = register_rich_vector_shape(&mut cached);
+            let shape_u = register_rich_vector_shape(&mut uncached);
+
+            let m1 = Matrix {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: Twips::from_pixels(24.25),
+                ty: Twips::from_pixels(40.5),
+            };
+            // Shift by (+20 px, -12 px): both exact multiples of 4px tile size -> same twip phase!
+            let m2 = Matrix {
+                tx: Twips::from_pixels(44.25),
+                ty: Twips::from_pixels(28.5),
+                ..m1
+            };
+
+            let mut cmds1 = CommandList::new();
+            cmds1.render_shape(shape_c.clone(), Transform { matrix: m1, ..Default::default() });
+            cached.submit_frame(Color::BLACK, cmds1, Vec::new());
+            assert_eq!(cached.strip_cache_stats().misses, 3);
+            assert_eq!(cached.strip_cache_stats().hits, 0);
+
+            let mut cmds2_c = CommandList::new();
+            cmds2_c.render_shape(shape_c, Transform { matrix: m2, ..Default::default() });
+            cached.submit_frame(Color::BLACK, cmds2_c, Vec::new());
+
+            let mut cmds2_u = CommandList::new();
+            cmds2_u.render_shape(shape_u, Transform { matrix: m2, ..Default::default() });
+            uncached.submit_frame(Color::BLACK, cmds2_u, Vec::new());
+
+            assert_eq!(
+                cached.strip_cache_stats().hits,
+                3,
+                "4px-aligned translation must hit all 3 draws (threads={num_threads})"
+            );
+            assert_eq!(cached.strip_cache_stats().misses, 3);
+            assert_eq!(
+                cached.framebuffer.data_as_u8_slice(),
+                uncached.framebuffer.data_as_u8_slice(),
+                "shifted strip replay must be pixel-identical (threads={num_threads})"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_cache_viewport_straddling_and_offscreen_culling() {
+        let dims = ViewportDimensions {
+            width: 32,
+            height: 32,
+            scale_factor: 1.0,
+        };
+        let mut cached = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            16 * 1024 * 1024,
+        );
+        let mut uncached = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            0,
+        );
+
+        let shape_c = register_rich_vector_shape(&mut cached);
+        let shape_u = register_rich_vector_shape(&mut uncached);
+
+        // Straddles top-left edge (0, 0).
+        let edge_matrix = Matrix::translate(Twips::from_pixels(2.0), Twips::from_pixels(1.5));
+        for frame in 0..2 {
+            let mut cmds_c = CommandList::new();
+            cmds_c.render_shape(
+                shape_c.clone(),
+                Transform {
+                    matrix: edge_matrix,
+                    ..Default::default()
+                },
+            );
+            cached.submit_frame(Color::BLACK, cmds_c, Vec::new());
+
+            let mut cmds_u = CommandList::new();
+            cmds_u.render_shape(
+                shape_u.clone(),
+                Transform {
+                    matrix: edge_matrix,
+                    ..Default::default()
+                },
+            );
+            uncached.submit_frame(Color::BLACK, cmds_u, Vec::new());
+
+            assert_eq!(
+                cached.framebuffer.data_as_u8_slice(),
+                uncached.framebuffer.data_as_u8_slice(),
+                "viewport-straddling parity failed on frame {frame}"
+            );
+        }
+        assert_eq!(cached.strip_cache_stats().misses, 3);
+        assert_eq!(cached.strip_cache_stats().hits, 3);
+
+        // Completely offscreen -> culled cleanly.
+        let offscreen = Matrix::translate(Twips::from_pixels(120.0), Twips::from_pixels(120.0));
+        let mut cmds_off = CommandList::new();
+        cmds_off.render_shape(
+            shape_c,
+            Transform {
+                matrix: offscreen,
+                ..Default::default()
+            },
+        );
+        cached.submit_frame(Color::BLACK, cmds_off, Vec::new());
+        assert_eq!(cached.strip_cache_stats().culled, 3);
+        assert!(
+            cached
+                .framebuffer
+                .data_as_u8_slice()
+                .chunks_exact(4)
+                .all(|px| px == [0, 0, 0, 255])
+        );
+    }
+
+    #[test]
+    fn strip_cache_bypasses_under_vector_mask_without_corrupting_cache() {
+        let dims = ViewportDimensions {
+            width: 48,
+            height: 48,
+            scale_factor: 1.0,
+        };
+        let mut cached = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            16 * 1024 * 1024,
+        );
+        let mut uncached = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            0,
+        );
+
+        let shape_c = register_rich_vector_shape(&mut cached);
+        let shape_u = register_rich_vector_shape(&mut uncached);
+        let center = Matrix::translate(Twips::from_pixels(24.0), Twips::from_pixels(24.0));
+
+        // Frame 1: unclipped (populates strip cache).
+        let mut cmds1_c = CommandList::new();
+        cmds1_c.render_shape(shape_c.clone(), Transform { matrix: center, ..Default::default() });
+        cached.submit_frame(Color::BLACK, cmds1_c, Vec::new());
+        assert_eq!(cached.strip_cache_stats().misses, 3);
+
+        // Frame 2: clipped by vector mask (must bypass cache and clip identically to uncached).
+        let build_masked = |shape: ShapeHandle| {
+            let mut cmds = CommandList::new();
+            cmds.push_mask();
+            cmds.draw_rect(
+                Color::WHITE,
+                Matrix::create_box(12.0, 24.0, Twips::from_pixels(18.0), Twips::from_pixels(12.0)),
+            );
+            cmds.activate_mask();
+            cmds.render_shape(shape, Transform { matrix: center, ..Default::default() });
+            cmds.deactivate_mask();
+            cmds.draw_rect(
+                Color::WHITE,
+                Matrix::create_box(12.0, 24.0, Twips::from_pixels(18.0), Twips::from_pixels(12.0)),
+            );
+            cmds.pop_mask();
+            cmds
+        };
+        cached.submit_frame(Color::BLACK, build_masked(shape_c.clone()), Vec::new());
+        uncached.submit_frame(Color::BLACK, build_masked(shape_u.clone()), Vec::new());
+        assert_eq!(
+            cached.framebuffer.data_as_u8_slice(),
+            uncached.framebuffer.data_as_u8_slice(),
+            "masked draw must match uncached output"
+        );
+        assert_eq!(cached.strip_cache_stats().hits, 0);
+
+        // Frame 3: unclipped again -> still hits cache cleanly!
+        let mut cmds3_c = CommandList::new();
+        cmds3_c.render_shape(shape_c, Transform { matrix: center, ..Default::default() });
+        cached.submit_frame(Color::BLACK, cmds3_c, Vec::new());
+
+        let mut cmds3_u = CommandList::new();
+        cmds3_u.render_shape(shape_u, Transform { matrix: center, ..Default::default() });
+        uncached.submit_frame(Color::BLACK, cmds3_u, Vec::new());
+
+        assert_eq!(cached.strip_cache_stats().hits, 3);
+        assert_eq!(
+            cached.framebuffer.data_as_u8_slice(),
+            uncached.framebuffer.data_as_u8_slice()
+        );
+    }
+
+    #[test]
+    fn strip_cache_enforces_memory_budget_and_clears_on_trim_memory() {
+        let dims = ViewportDimensions {
+            width: 64,
+            height: 64,
+            scale_factor: 1.0,
+        };
+        // Tiny 8 KB cache so inserting several distinct scales triggers LRU eviction.
+        let budget = 8 * 1024;
+        let mut backend = SoftwareRenderBackend::new_with_config(
+            RecordingTarget::default(),
+            dims,
+            0,
+            budget,
+        );
+        let shape = register_rich_vector_shape(&mut backend);
+
+        for i in 0..12 {
+            let scale = 0.5 + (i as f32) * 0.1;
+            let mut cmds = CommandList::new();
+            cmds.render_shape(
+                shape.clone(),
+                Transform {
+                    matrix: Matrix {
+                        a: scale,
+                        d: scale,
+                        tx: Twips::from_pixels(32.0),
+                        ty: Twips::from_pixels(32.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            backend.submit_frame(Color::BLACK, cmds, Vec::new());
+        }
+
+        let stats = backend.strip_cache_stats();
+        assert!(stats.evictions > 0, "expected LRU evictions under tight budget");
+        assert!(
+            stats.cached_bytes <= budget,
+            "cached_bytes ({}) must not exceed budget ({})",
+            stats.cached_bytes,
+            budget
+        );
+        assert!(stats.entries > 0);
+
+        backend.trim_memory();
+        let after_trim = backend.strip_cache_stats();
+        assert_eq!(after_trim.entries, 0);
+        assert_eq!(after_trim.cached_bytes, 0);
     }
 }

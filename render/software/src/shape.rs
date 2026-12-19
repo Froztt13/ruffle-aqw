@@ -3,12 +3,13 @@ use ruffle_render::bitmap::{BitmapHandle, BitmapSource};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::{
     Color, ColorTransform, FillStyle, GradientInterpolation, GradientSpread, LineCapStyle,
     LineJoinStyle,
 };
 use vello_cpu::color::{AlphaColor, ColorSpaceTag, DynamicColor, Srgb};
-use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Point, Stroke};
+use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Point, Rect, Shape as _, Stroke};
 use vello_cpu::peniko::{
     ColorStop, Extend, Fill, Gradient, GradientKind, LinearGradientPosition,
     RadialGradientPosition,
@@ -17,8 +18,11 @@ use vello_cpu::peniko::{
 /// Flash's canonical gradient coordinate box spans `[-16384, +16384]` twips = `[-819.2, +819.2]` px.
 const GRADIENT_EXTENT_PX: f64 = 16384.0 / 20.0;
 
+static NEXT_SHAPE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct SoftwareShape {
+    pub id: u64,
     pub draws: Vec<SoftwareDraw>,
 }
 
@@ -28,11 +32,13 @@ impl ShapeHandleImpl for SoftwareShape {}
 pub enum SoftwareDraw {
     Fill {
         path: BezPath,
+        bbox: Rect,
         fill_rule: Fill,
         style: SoftwareFillStyle,
     },
     Stroke {
         path: BezPath,
+        bbox: Rect,
         width_px: f64,
         start_cap: Cap,
         end_cap: Cap,
@@ -183,12 +189,14 @@ pub fn compile_shape(
                     continue;
                 };
                 let path = commands_to_bezpath(commands, false);
+                let bbox = path.bounding_box();
                 let fill_rule = match winding_rule {
                     FillRule::EvenOdd => Fill::EvenOdd,
                     FillRule::NonZero => Fill::NonZero,
                 };
                 draws.push(SoftwareDraw::Fill {
                     path,
+                    bbox,
                     fill_rule,
                     style: fill_style,
                 });
@@ -204,6 +212,7 @@ pub fn compile_shape(
                     continue;
                 };
                 let path = commands_to_bezpath(commands, *is_closed);
+                let bbox = path.bounding_box();
                 let convert_cap = |c: LineCapStyle| match c {
                     LineCapStyle::Round => Cap::Round,
                     LineCapStyle::Square => Cap::Square,
@@ -218,6 +227,7 @@ pub fn compile_shape(
                 };
                 draws.push(SoftwareDraw::Stroke {
                     path,
+                    bbox,
                     width_px: style.width().to_pixels(),
                     start_cap,
                     end_cap,
@@ -231,7 +241,8 @@ pub fn compile_shape(
         }
     }
 
-    SoftwareShape { draws }
+    let id = NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed);
+    SoftwareShape { id, draws }
 }
 
 fn convert_fill_style(

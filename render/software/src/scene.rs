@@ -3,6 +3,7 @@ use crate::shape::{
     SoftwareDraw, SoftwareFillStyle, as_software_shape, build_gradient, color_to_alpha_color,
     compute_stroke_width, make_stroke, matrix_to_affine, raw_color_to_alpha_color,
 };
+use crate::strip_cache::{StripCache, StripLookup};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
@@ -32,19 +33,32 @@ enum MaskEntry {
 pub struct SceneExecutor<'a> {
     ctx: &'a mut RenderContext,
     resources: &'a mut Resources,
+    strip_cache: Option<&'a mut StripCache>,
+    aliasing_threshold: Option<u8>,
     mask_stack: Vec<MaskEntry>,
     open_layers: usize,
+    /// Number of active vector clip layers (`push_clip_layer`). When `> 0`, the strip cache
+    /// is bypassed so `vello_cpu` can clip path strips directly against the active clip stack.
+    active_clips: usize,
     /// Nested masks encountered while already building/clearing a mask are skipped cleanly.
     nested_mask_skips: u32,
 }
 
 impl<'a> SceneExecutor<'a> {
-    pub fn new(ctx: &'a mut RenderContext, resources: &'a mut Resources) -> Self {
+    pub fn new(
+        ctx: &'a mut RenderContext,
+        resources: &'a mut Resources,
+        strip_cache: Option<&'a mut StripCache>,
+        aliasing_threshold: Option<u8>,
+    ) -> Self {
         Self {
             ctx,
             resources,
+            strip_cache,
+            aliasing_threshold,
             mask_stack: Vec::new(),
             open_layers: 0,
+            active_clips: 0,
             nested_mask_skips: 0,
         }
     }
@@ -312,15 +326,46 @@ impl CommandHandler for SceneExecutor<'_> {
         }
 
         let ct = &transform.color_transform;
-        for draw in &shape.draws {
+        let scene_w = self.ctx.width();
+        let scene_h = self.ctx.height();
+        for (draw_index, draw) in shape.draws.iter().enumerate() {
             match draw {
                 SoftwareDraw::Fill {
                     path,
+                    bbox,
                     fill_rule,
                     style,
                 } => {
                     if !self.apply_fill_style(style, Affine::IDENTITY, ct) {
                         continue;
+                    }
+                    if self.active_clips == 0
+                        && let Some(cache) = self.strip_cache.as_deref_mut()
+                    {
+                        match cache.get_or_generate_fill(
+                            shape.id,
+                            draw_index as u32,
+                            path,
+                            *bbox,
+                            *fill_rule,
+                            &transform.matrix,
+                            affine,
+                            scene_w,
+                            scene_h,
+                            self.aliasing_threshold,
+                        ) {
+                            StripLookup::Culled => continue,
+                            StripLookup::Replay {
+                                strips,
+                                alphas,
+                                shift,
+                            } => {
+                                self.ctx.set_transform(affine);
+                                self.ctx.fill_cached_strips(strips, alphas, shift);
+                                continue;
+                            }
+                            StripLookup::Bypass => {}
+                        }
                     }
                     self.ctx.set_transform(affine);
                     self.ctx.set_fill_rule(*fill_rule);
@@ -328,6 +373,7 @@ impl CommandHandler for SceneExecutor<'_> {
                 }
                 SoftwareDraw::Stroke {
                     path,
+                    bbox,
                     width_px,
                     start_cap,
                     end_cap,
@@ -339,21 +385,57 @@ impl CommandHandler for SceneExecutor<'_> {
                 } => {
                     let (eff_width, in_device_space) =
                         compute_stroke_width(&transform.matrix, *width_px, *scale_x, *scale_y);
+                    let base_paint_tx = if in_device_space {
+                        affine
+                    } else {
+                        Affine::IDENTITY
+                    };
+                    if !self.apply_fill_style(style, base_paint_tx, ct) {
+                        continue;
+                    }
                     let stroke = make_stroke(eff_width, *start_cap, *end_cap, *join, *miter_limit);
-                    self.ctx.set_stroke(stroke);
 
-                    if in_device_space {
-                        if !self.apply_fill_style(style, affine, ct) {
-                            continue;
+                    if self.active_clips == 0
+                        && let Some(cache) = self.strip_cache.as_deref_mut()
+                    {
+                        match cache.get_or_generate_stroke(
+                            shape.id,
+                            draw_index as u32,
+                            path,
+                            *bbox,
+                            &stroke,
+                            in_device_space,
+                            &transform.matrix,
+                            affine,
+                            scene_w,
+                            scene_h,
+                            self.aliasing_threshold,
+                        ) {
+                            StripLookup::Culled => continue,
+                            StripLookup::Replay {
+                                strips,
+                                alphas,
+                                shift,
+                            } => {
+                                self.ctx.set_transform(if in_device_space {
+                                    Affine::IDENTITY
+                                } else {
+                                    affine
+                                });
+                                self.ctx.fill_cached_strips(strips, alphas, shift);
+                                continue;
+                            }
+                            StripLookup::Bypass => {}
                         }
+                    }
+
+                    self.ctx.set_stroke(stroke);
+                    if in_device_space {
                         let mut device_path = path.clone();
                         device_path.apply_affine(affine);
                         self.ctx.set_transform(Affine::IDENTITY);
                         self.ctx.stroke_path(&device_path);
                     } else {
-                        if !self.apply_fill_style(style, Affine::IDENTITY, ct) {
-                            continue;
-                        }
                         self.ctx.set_transform(affine);
                         self.ctx.stroke_path(path);
                     }
@@ -382,7 +464,7 @@ impl CommandHandler for SceneExecutor<'_> {
                 num_threads: 0,
             },
         );
-        let mut mask_exec = SceneExecutor::new(&mut mask_ctx, self.resources);
+        let mut mask_exec = SceneExecutor::new(&mut mask_ctx, self.resources, None, self.aliasing_threshold);
         mask_commands.execute(&mut mask_exec);
         mask_exec.finish();
         mask_ctx.flush();
@@ -446,6 +528,7 @@ impl CommandHandler for SceneExecutor<'_> {
             self.ctx.set_fill_rule(Fill::NonZero);
             self.ctx.push_clip_layer(&mask_path);
             self.open_layers += 1;
+            self.active_clips += 1;
             self.mask_stack.push(MaskEntry::Active);
         }
     }
@@ -461,6 +544,7 @@ impl CommandHandler for SceneExecutor<'_> {
                 self.ctx.pop_layer();
                 self.open_layers -= 1;
             }
+            self.active_clips = self.active_clips.saturating_sub(1);
             self.mask_stack.push(MaskEntry::Clearing);
         }
     }
@@ -477,6 +561,7 @@ impl CommandHandler for SceneExecutor<'_> {
                     self.ctx.pop_layer();
                     self.open_layers -= 1;
                 }
+                self.active_clips = self.active_clips.saturating_sub(1);
             }
             Some(MaskEntry::Building(_)) | None => {}
         }
