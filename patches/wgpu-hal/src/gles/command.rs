@@ -914,6 +914,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .private_caps
             .contains(super::PrivateCapabilities::VERTEX_BUFFER_LAYOUT)
         {
+            // Turu: disable vertex attributes enabled by the previous pipeline that this
+            // pipeline does not use, and keep `state.vertex_attributes` populated so
+            // subsequent pipeline switches and `end_render_pass` also disable stale VAO
+            // attributes. Otherwise switching from a 2-attribute pipeline to a 1-attribute
+            // pipeline leaves attribute 1 enabled on the shared VAO and reads past the bound
+            // vertex buffer on GLES 3.1/3.2 (observed on PowerVR Rogue GE8320).
+            for old in &self.state.vertex_attributes {
+                if !pipeline
+                    .vertex_attributes
+                    .iter()
+                    .any(|vat| vat.location == old.location)
+                {
+                    self.cmd_buffer
+                        .commands
+                        .push(C::UnsetVertexAttribute(old.location));
+                }
+            }
+            self.state.vertex_attributes.clear();
             for vat in pipeline.vertex_attributes.iter() {
                 let vb = pipeline.vertex_buffers[vat.buffer_index as usize]
                     .as_ref()
@@ -924,6 +942,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     buffer_desc: vb.clone(),
                     attribute_desc: vat.clone(),
                 });
+                self.state.vertex_attributes.push(vat.clone());
             }
         } else {
             for vat in &self.state.vertex_attributes {
@@ -1603,6 +1622,139 @@ mod tests {
         assert_eq!(
             color_targets,
             [wgt::ColorWrites::empty(), wgt::ColorWrites::ALL]
+        );
+    }
+
+    #[cfg(not(webgl))]
+    #[test]
+    fn vertex_buffer_layout_unsets_stale_attributes_on_switch_and_pass_end() {
+        use alloc::{boxed::Box, sync::Arc};
+        use arrayvec::ArrayVec;
+
+        use super::super::Command as C;
+        use crate::CommandEncoder as _;
+
+        let counters = Arc::new(wgt::HalCounters::default());
+        counters.command_encoders.add(1);
+        let mut encoder = super::super::CommandEncoder {
+            cmd_buffer: Default::default(),
+            state: super::State::default(),
+            private_caps: PrivateCapabilities::VERTEX_BUFFER_LAYOUT,
+            workarounds: Workarounds::empty(),
+            counters,
+            spare_buffers: Arc::new(super::super::aqw::SpareBuffers::default()),
+        };
+
+        let view = super::super::TextureView {
+            inner: super::super::TextureInner::DefaultRenderbuffer,
+            aspects: crate::FormatAspects::COLOR,
+            mip_levels: 0..1,
+            array_layers: 0..1,
+            format: wgt::TextureFormat::Rgba8Unorm,
+        };
+        let color_attachment = Some(crate::ColorAttachment {
+            target: crate::Attachment {
+                view: &view,
+                usage: wgt::TextureUses::COLOR_TARGET,
+            },
+            depth_slice: None,
+            resolve_target: None,
+            ops: crate::AttachmentOps::LOAD | crate::AttachmentOps::STORE,
+            clear_value: wgt::Color::TRANSPARENT,
+        });
+        let pass_desc =
+            crate::RenderPassDescriptor::<super::super::QuerySet, super::super::TextureView> {
+                label: None,
+                extent: wgt::Extent3d {
+                    width: 16,
+                    height: 16,
+                    depth_or_array_layers: 1,
+                },
+                sample_count: 1,
+                color_attachments: core::slice::from_ref(&color_attachment),
+                depth_stencil_attachment: None,
+                multiview_mask: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            };
+        let make_pipeline = |locations: &[u32]| super::super::RenderPipeline {
+            inner: Arc::new(super::super::PipelineInner {
+                program: glow::NativeProgram(core::num::NonZeroU32::new(1).unwrap()),
+                sampler_map: [None; super::super::MAX_TEXTURE_SLOTS],
+                first_instance_location: None,
+                immediates_descs: ArrayVec::new(),
+                clip_distance_count: 0,
+            }),
+            primitive: wgt::PrimitiveState::default(),
+            vertex_buffers: Box::new([Some(super::super::VertexBufferDesc {
+                step: wgt::VertexStepMode::Vertex,
+                stride: 16,
+            })]),
+            vertex_attributes: locations
+                .iter()
+                .map(|&location| super::super::AttributeDesc {
+                    location,
+                    buffer_index: 0,
+                    ..Default::default()
+                })
+                .collect(),
+            color_targets: Box::new([super::super::ColorTargetDesc {
+                mask: wgt::ColorWrites::ALL,
+                blend: None,
+            }]),
+            depth: None,
+            depth_bias: wgt::DepthBiasState::default(),
+            stencil: None,
+            alpha_to_coverage_enabled: false,
+        };
+
+        let two_attr = make_pipeline(&[0, 1]);
+        let one_attr = make_pipeline(&[0]);
+
+        let (unsets_after_switch, cmd_buf) = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.begin_render_pass(&pass_desc).unwrap();
+
+            encoder.set_render_pipeline(&two_attr);
+            let before_switch = encoder.cmd_buffer.commands.len();
+
+            encoder.set_render_pipeline(&one_attr);
+            let unsets_after_switch: alloc::vec::Vec<u32> = encoder.cmd_buffer.commands
+                [before_switch..]
+                .iter()
+                .filter_map(|cmd| match *cmd {
+                    C::UnsetVertexAttribute(loc) => Some(loc),
+                    _ => None,
+                })
+                .collect();
+
+            encoder.end_render_pass();
+            assert!(
+                encoder.state.vertex_attributes.is_empty(),
+                "end_render_pass should clear tracked vertex_attributes"
+            );
+
+            (unsets_after_switch, encoder.end_encoding().unwrap())
+        };
+
+        assert_eq!(
+            unsets_after_switch,
+            [1],
+            "switching from [0, 1] to [0] must unset only attribute 1"
+        );
+
+        let all_unsets: alloc::vec::Vec<u32> = cmd_buf
+            .commands
+            .iter()
+            .filter_map(|cmd| match *cmd {
+                C::UnsetVertexAttribute(loc) => Some(loc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            all_unsets,
+            [1, 0],
+            "end_render_pass must unset remaining attribute 0"
         );
     }
 

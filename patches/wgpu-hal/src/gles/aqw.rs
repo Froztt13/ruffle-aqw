@@ -86,19 +86,49 @@ pub(super) fn stats_enabled() -> bool {
     false
 }
 
+/// Turu: whether a GL adapter's `GL_VENDOR` / `GL_RENDERER` identifies a PowerVR GPU.
+pub(super) fn is_powervr_renderer(vendor: &str, renderer: &str) -> bool {
+    contains_ascii_ignore_case(renderer, "powervr")
+        || contains_ascii_ignore_case(vendor, "imagination")
+        || contains_ascii_ignore_case(vendor, "imgtec")
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Turu: set by [`note_adapter`] when `Adapter::expose` sees a PowerVR GL driver.
+static IS_POWERVR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turu: records the active GL adapter's vendor/renderer for driver-specific defaults.
+pub(super) fn note_adapter(vendor: &str, renderer: &str) {
+    IS_POWERVR.store(
+        is_powervr_renderer(vendor, renderer),
+        core::sync::atomic::Ordering::Release,
+    );
+}
+
 /// The levers of G2, G5, and R1b (`RUFFLE_GL_LEVERS`, asked once): a comma-separated list of
 /// `fbo` (G2a: detach only stale attachments), `state` (G2b: skip calls that set what's already
 /// set), `current` (G5b: `AdapterContext::hold` keeps the EGL context current through a frame),
 /// `recycle` (G5c: emptied command buffers are reused, [`SpareBuffers`]) and `share_cb` (R1b:
 /// consecutive render passes share one command buffer when no writable storage resources exist).
-/// Unset: `fbo`, `state` and `share_cb`; `current` and `recycle` gained nothing measurable on a
-/// phone (ANGLE over Vulkan, docs/GL_RENDERER_PROPOSAL.md in Turu, G5), so they're only on when
-/// named. `none` (or empty): none, the replay and locking as upstream wgpu has them.
+/// Unset: `fbo`, `state` and `share_cb` (or all off on PowerVR OpenGL ES drivers); `current` and
+/// `recycle` gained nothing measurable on a phone (ANGLE over Vulkan, docs/GL_RENDERER_PROPOSAL.md
+/// in Turu, G5), so they're only on when named. `none` (or empty): none, the replay and locking as
+/// upstream wgpu has them.
 ///
 /// `RUFFLE_GL_AB=<lever>,<seconds>` flips one lever in every other window of `<seconds>`, and
 /// logs each switch: an A/B run in one session, in the same room with the same players (a new
 /// session lands in another room, so runs across sessions don't compare).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Levers {
     pub fbo: bool,
     pub state: bool,
@@ -108,27 +138,42 @@ pub(super) struct Levers {
     pub share_cb: bool,
 }
 
+/// Turu: resolves GL replay levers from an optional `RUFFLE_GL_LEVERS` override and
+/// whether the adapter is a PowerVR GPU (which defaults all levers off unless overridden).
+fn resolve_levers(env_list: Option<&str>, powervr: bool) -> Levers {
+    match env_list {
+        Some(list) => {
+            let has = |name: &str| list.split(',').any(|l| l.trim() == name);
+            Levers {
+                fbo: has("fbo"),
+                state: has("state"),
+                current: has("current"),
+                recycle: has("recycle"),
+                share_cb: has("share_cb"),
+            }
+        }
+        None if powervr => Levers::NONE,
+        None => Levers::DEFAULT,
+    }
+}
+
 pub(super) fn levers() -> Levers {
+    let powervr = IS_POWERVR.load(core::sync::atomic::Ordering::Acquire);
     #[cfg(gles_with_std)]
     {
-        static LEVERS: std::sync::OnceLock<Levers> = std::sync::OnceLock::new();
-        let levers = *LEVERS.get_or_init(|| match std::env::var("RUFFLE_GL_LEVERS") {
-            Err(_) => Levers::DEFAULT,
-            Ok(list) => {
-                let has = |name: &str| list.split(',').any(|l| l.trim() == name);
-                Levers {
-                    fbo: has("fbo"),
-                    state: has("state"),
-                    current: has("current"),
-                    recycle: has("recycle"),
-                    share_cb: has("share_cb"),
-                }
-            }
+        // Turu: cache only the env override, not the resolved `Levers`, so a call before
+        // `Adapter::expose` cannot latch `Levers::DEFAULT` on PowerVR.
+        static ENV_LEVERS: std::sync::OnceLock<Option<Levers>> = std::sync::OnceLock::new();
+        let env_levers = *ENV_LEVERS.get_or_init(|| {
+            std::env::var("RUFFLE_GL_LEVERS")
+                .ok()
+                .map(|list| resolve_levers(Some(&list), false))
         });
+        let levers = env_levers.unwrap_or_else(|| resolve_levers(None, powervr));
         ab::flipped(levers)
     }
     #[cfg(not(gles_with_std))]
-    Levers::DEFAULT
+    resolve_levers(None, powervr)
 }
 
 impl Levers {
@@ -138,6 +183,14 @@ impl Levers {
         current: false,
         recycle: false,
         share_cb: true,
+    };
+
+    const NONE: Levers = Levers {
+        fbo: false,
+        state: false,
+        current: false,
+        recycle: false,
+        share_cb: false,
     };
 
     fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
@@ -1635,6 +1688,49 @@ mod tests {
         assert_eq!(error_name(glow::INVALID_ENUM), "GL_INVALID_ENUM");
         assert_eq!(error_name(glow::OUT_OF_MEMORY), "GL_OUT_OF_MEMORY");
         assert_eq!(error_name(0xDEAD), "an unknown GL error");
+    }
+
+    #[test]
+    fn is_powervr_renderer_matches_powervr_and_rejects_other_gpus() {
+        assert!(is_powervr_renderer(
+            "Imagination Technologies",
+            "PowerVR Rogue GE8320"
+        ));
+        assert!(is_powervr_renderer("ImgTec", "Rogue GE8320"));
+        assert!(is_powervr_renderer("Unknown", "powervr b-series"));
+        assert!(!is_powervr_renderer("Qualcomm", "Adreno (TM) 619"));
+        assert!(!is_powervr_renderer("ARM", "Mali-G52 MC2"));
+        assert!(!is_powervr_renderer(
+            "Google Inc. (Samsung)",
+            "ANGLE (Samsung, ANGLE Vulkan Graphics Engine, OpenGL ES 3.2)"
+        ));
+    }
+
+    #[test]
+    fn resolve_levers_defaults_off_on_powervr_and_honors_explicit_overrides() {
+        assert_eq!(resolve_levers(None, true), Levers::NONE);
+        assert_eq!(
+            resolve_levers(None, false),
+            Levers {
+                fbo: true,
+                state: true,
+                current: false,
+                recycle: false,
+                share_cb: true,
+            }
+        );
+        assert_eq!(
+            resolve_levers(Some("fbo,state"), true),
+            Levers {
+                fbo: true,
+                state: true,
+                current: false,
+                recycle: false,
+                share_cb: false,
+            }
+        );
+        assert_eq!(resolve_levers(Some("none"), false), Levers::NONE);
+        assert_eq!(resolve_levers(Some(""), false), Levers::NONE);
     }
 
     #[test]

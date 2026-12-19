@@ -39,13 +39,67 @@ impl Debug for Descriptors {
     }
 }
 
+/// Turu: PCI/Khronos vendor ID for Imagination Technologies (PowerVR).
+const VENDOR_IMGTEC: u32 = 0x1010;
+
+/// Turu: whether the adapter is a PowerVR GPU running on the OpenGL / OpenGL ES backend.
+fn is_powervr_gl(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == Backend::Gl
+        && (info.vendor == VENDOR_IMGTEC
+            || info
+                .name
+                .as_bytes()
+                .windows(b"powervr".len())
+                .any(|w| w.eq_ignore_ascii_case(b"powervr")))
+}
+
+/// Turu: decides whether draws can use `base_vertex` offsets.
+///
+/// PowerVR OpenGL ES 3.2 drivers (such as Rogue GE8320) misdraw with
+/// `glDrawElementsInstancedBaseVertex`, so `base_vertex` defaults off there unless
+/// `RUFFLE_BASE_VERTEX=1` overrides it; `RUFFLE_NO_BASE_VERTEX` always disables it.
+fn resolve_base_vertex(
+    info: &wgpu::AdapterInfo,
+    downlevel: wgpu::DownlevelFlags,
+    force_on: bool,
+    force_off: bool,
+) -> bool {
+    if force_off || !downlevel.contains(wgpu::DownlevelFlags::BASE_VERTEX) {
+        return false;
+    }
+    if is_powervr_gl(info) { force_on } else { true }
+}
+
+/// Turu: formats the PowerVR OpenGL quirk suffix for [`device_summary`], or `None` on other
+/// adapters so `Client log` / `DiagnosticReport` captures the active quirk state.
+fn powervr_gl_quirk_note(
+    info: &wgpu::AdapterInfo,
+    base_vertex: bool,
+    gl_levers_env: Option<&str>,
+) -> Option<String> {
+    if !is_powervr_gl(info) {
+        return None;
+    }
+    Some(format!(
+        "; PowerVR OpenGL quirk: base_vertex {}, RUFFLE_GL_LEVERS={}",
+        if base_vertex { "on (override)" } else { "off" },
+        gl_levers_env.unwrap_or("none (PowerVR default)"),
+    ))
+}
+
 /// Turu: the API version, the downlevel flags and the limits the renderer depends on, for logs
 /// and bug reports (a driver that misdraws says nothing, so a report has to say what it was).
 pub fn device_summary(adapter: &wgpu::Adapter, limits: &wgpu::Limits, base_vertex: bool) -> String {
     let info = adapter.get_info();
     let downlevel = adapter.get_downlevel_capabilities();
+    let quirk = powervr_gl_quirk_note(
+        &info,
+        base_vertex,
+        std::env::var("RUFFLE_GL_LEVERS").ok().as_deref(),
+    )
+    .unwrap_or_default();
     format!(
-        "Device: {:?} {} ({}); base_vertex draws: {base_vertex}; downlevel {:?}; limits: uniform binding {} B ({} transforms per draw), texture 2D {}, color attachments {}",
+        "Device: {:?} {} ({}); base_vertex draws: {base_vertex}; downlevel {:?}; limits: uniform binding {} B ({} transforms per draw), texture 2D {}, color attachments {}{quirk}",
         info.backend,
         info.driver_info,
         info.name,
@@ -75,13 +129,18 @@ impl Descriptors {
         let shaders = Shaders::new(&device);
         let quad = Quad::new(&device);
         let filters = Filters::new(&device);
-        let backend = adapter.get_info().backend;
-        // Turu: `RUFFLE_NO_BASE_VERTEX=1` forces the per-shape-slice path, to test without it.
-        let base_vertex = std::env::var_os("RUFFLE_NO_BASE_VERTEX").is_none()
-            && adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+        let info = adapter.get_info();
+        let backend = info.backend;
+        // Turu: `RUFFLE_NO_BASE_VERTEX=1` forces the per-shape-slice path; on PowerVR OpenGL ES
+        // `base_vertex` defaults off unless `RUFFLE_BASE_VERTEX=1` overrides it.
+        let force_off = std::env::var_os("RUFFLE_NO_BASE_VERTEX").is_some();
+        let force_on = std::env::var("RUFFLE_BASE_VERTEX").is_ok_and(|v| !v.is_empty() && v != "0");
+        let base_vertex = resolve_base_vertex(
+            &info,
+            adapter.get_downlevel_capabilities().flags,
+            force_on,
+            force_off,
+        );
         // Turu: what the device is, in one line (on `ruffle_aqw_perf`, which the Android app's
         // log filter lets through at info; this crate's own target it holds at warn).
         tracing::info!(
@@ -449,5 +508,73 @@ impl Quad {
             indices_line: ibo_line,
             indices_line_rect: ibo_line_rect,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter_info(backend: Backend, vendor: u32, name: &str) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend)
+        }
+    }
+
+    #[test]
+    fn resolve_base_vertex_disables_by_default_on_powervr_gl() {
+        let pvr_gl = adapter_info(Backend::Gl, VENDOR_IMGTEC, "PowerVR Rogue GE8320");
+        let pvr_gl_name_only = adapter_info(Backend::Gl, 0, "PowerVR Rogue GE8320");
+        let with_bv = wgpu::DownlevelFlags::BASE_VERTEX;
+        let without_bv = wgpu::DownlevelFlags::empty();
+
+        assert!(!resolve_base_vertex(&pvr_gl, with_bv, false, false));
+        assert!(!resolve_base_vertex(
+            &pvr_gl_name_only,
+            with_bv,
+            false,
+            false
+        ));
+        assert!(resolve_base_vertex(&pvr_gl, with_bv, true, false));
+        assert!(!resolve_base_vertex(&pvr_gl, with_bv, true, true));
+        assert!(!resolve_base_vertex(&pvr_gl, without_bv, true, false));
+    }
+
+    #[test]
+    fn resolve_base_vertex_leaves_powervr_vulkan_and_other_gl_unaffected() {
+        let pvr_vk = adapter_info(Backend::Vulkan, VENDOR_IMGTEC, "PowerVR Rogue GE8320");
+        let adreno_gl = adapter_info(Backend::Gl, 0x5143, "Adreno (TM) 619");
+        let with_bv = wgpu::DownlevelFlags::BASE_VERTEX;
+        let without_bv = wgpu::DownlevelFlags::empty();
+
+        assert!(resolve_base_vertex(&pvr_vk, with_bv, false, false));
+        assert!(!resolve_base_vertex(&pvr_vk, with_bv, false, true));
+
+        // Non-PowerVR GLES 3.2 (has BASE_VERTEX) vs GLES 3.0 (lacks BASE_VERTEX).
+        assert!(resolve_base_vertex(&adreno_gl, with_bv, false, false));
+        assert!(!resolve_base_vertex(&adreno_gl, with_bv, false, true));
+        assert!(!resolve_base_vertex(&adreno_gl, without_bv, false, false));
+    }
+
+    #[test]
+    fn powervr_gl_quirk_note_formats_powervr_gl_and_skips_other_adapters() {
+        let pvr_gl = adapter_info(Backend::Gl, VENDOR_IMGTEC, "PowerVR Rogue GE8320");
+        let pvr_vk = adapter_info(Backend::Vulkan, VENDOR_IMGTEC, "PowerVR Rogue GE8320");
+        let adreno_gl = adapter_info(Backend::Gl, 0x5143, "Adreno (TM) 619");
+
+        assert_eq!(
+            powervr_gl_quirk_note(&pvr_gl, false, None).as_deref(),
+            Some(
+                "; PowerVR OpenGL quirk: base_vertex off, RUFFLE_GL_LEVERS=none (PowerVR default)"
+            )
+        );
+        assert_eq!(
+            powervr_gl_quirk_note(&pvr_gl, true, Some("fbo,state")).as_deref(),
+            Some("; PowerVR OpenGL quirk: base_vertex on (override), RUFFLE_GL_LEVERS=fbo,state")
+        );
+        assert_eq!(powervr_gl_quirk_note(&pvr_vk, true, None), None);
+        assert_eq!(powervr_gl_quirk_note(&adreno_gl, true, None), None);
     }
 }

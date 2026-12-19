@@ -174,7 +174,8 @@ impl super::Adapter {
         // source: Sascha Willems at Vulkan
         let vendor_id = if vendor.contains("amd") {
             db::amd::VENDOR
-        } else if vendor.contains("imgtec") {
+        // Turu: PowerVR Android drivers report "Imagination Technologies", not "imgtec".
+        } else if vendor.contains("imgtec") || vendor.contains("imagination") {
             db::imgtec::VENDOR
         } else if vendor.contains("nvidia") {
             db::nvidia::VENDOR
@@ -233,6 +234,8 @@ impl super::Adapter {
         log::debug!("Vendor: {vendor}");
         log::debug!("Renderer: {renderer}");
         log::debug!("Version: {version}");
+        // Turu: record PowerVR OpenGL ES adapters so `aqw::levers()` defaults off there.
+        super::aqw::note_adapter(&vendor, &renderer);
 
         let full_ver = Self::parse_full_version(&version).ok();
         let es_ver = full_ver.map_or_else(|| Self::parse_version(&version).ok(), |_| None);
