@@ -52,7 +52,7 @@ reqwest = { workspace = true, features = [
 ] }
 tokio = { workspace = true, features = ["net", "macros"], optional = true }
 # Turu: TCP keepalive on game sockets so background mobile/NAT links don't drop silently.
-socket2 = { version = "0.6", optional = true }
+socket2 = { version = "0.6", optional = true, features = ["all"] }
 cpal = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 

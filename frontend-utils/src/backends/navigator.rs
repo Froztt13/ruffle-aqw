@@ -30,6 +30,26 @@ use tokio::net::TcpStream;
 use tracing::warn;
 use url::{ParseError, Url};
 
+// Turu: TCP keepalive parameters for connected game sockets.
+// 60 s idle stays well below 5-15 min mobile carrier/router NAT idle timeouts while halving idle
+// radio wakeups compared to 30 s. With 8 retries x 15 s interval, the kernel tolerates 180 s
+// (3 min) of silence before aborting with ETIMEDOUT, surviving brief OEM background cgroup
+// freeze / firewall windows on Android without dropping live game sockets.
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_RETRIES: u32 = 8;
+
+// Turu: configure TCP keepalive on connected game sockets.
+fn configure_tcp_keepalive(sock: socket2::SockRef<'_>) -> io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
+    sock.set_tcp_keepalive(&keepalive)
+}
+
 pub trait NavigatorInterface: Clone + Send + 'static {
     fn navigate_to_website(&self, url: Url);
 
@@ -495,15 +515,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     return;
                 }
                 Ok(stream) => {
-                    // Turu: configure TCP keepalive so background mobile/NAT connections don't
-                    // silently drop idle game sockets and half-open peers are detected in ~60 s
-                    // instead of ~2 hours.
-                    let keepalive = socket2::TcpKeepalive::new()
-                        .with_time(Duration::from_secs(30))
-                        .with_interval(Duration::from_secs(10));
-                    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
-                    let keepalive = keepalive.with_retries(3);
-                    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+                    // Turu: configure TCP keepalive so background mobile/NAT connections stay
+                    // alive without prematurely aborting during brief OEM background freezes.
+                    let _ = configure_tcp_keepalive(socket2::SockRef::from(&stream));
                     let action = SocketAction::Connect(handle, ConnectionState::Connected);
                     if !send_action(&sender, action).await {
                         return;
@@ -798,6 +812,45 @@ mod tests {
             client_read;
             Connect(dummy_handle!(), ConnectionState::Connected),
         );
+    }
+
+    // Turu: verify TCP keepalive is enabled with the relaxed mobile/OEM-freeze window.
+    #[test]
+    fn test_configure_tcp_keepalive() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("create TCP socket");
+
+        configure_tcp_keepalive(socket2::SockRef::from(&socket)).expect("configure TCP keepalive");
+
+        assert!(
+            socket.keepalive().expect("read SO_KEEPALIVE"),
+            "SO_KEEPALIVE must be enabled"
+        );
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(
+                socket
+                    .tcp_keepalive_time()
+                    .expect("read TCP keepalive idle time"),
+                TCP_KEEPALIVE_TIME
+            );
+            assert_eq!(
+                socket
+                    .tcp_keepalive_interval()
+                    .expect("read TCP keepalive interval"),
+                TCP_KEEPALIVE_INTERVAL
+            );
+            assert_eq!(
+                socket
+                    .tcp_keepalive_retries()
+                    .expect("read TCP keepalive retries"),
+                TCP_KEEPALIVE_RETRIES
+            );
+        }
     }
 
     #[macro_rules_attribute::apply(async_test)]
