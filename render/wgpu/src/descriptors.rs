@@ -7,6 +7,8 @@ use crate::{
 };
 use fnv::FnvHashMap;
 use std::fmt::Debug;
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::Backend;
@@ -30,6 +32,8 @@ pub struct Descriptors {
     /// being built (e.g. by `warm_up`) doesn't block the others.
     pipelines: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), Arc<OnceLock<Arc<Pipelines>>>>>,
     pub filters: Filters,
+    pub pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_path: Option<PathBuf>,
     warm_up_started: AtomicBool,
 }
 
@@ -123,6 +127,18 @@ impl Descriptors {
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Self {
+        Self::new_with_pipeline_cache(instance, adapter, device, queue, None)
+    }
+
+    /// Creates [`Descriptors`] and, when `cache_dir` is provided and the adapter supports
+    /// `wgpu::Features::PIPELINE_CACHE` (Vulkan), loads a driver-keyed disk pipeline cache.
+    pub fn new_with_pipeline_cache(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        cache_dir: Option<&Path>,
+    ) -> Self {
         let limits = device.limits();
         let bind_layouts = BindLayouts::new(&device);
         let bitmap_samplers = BitmapSamplers::new(&device);
@@ -131,6 +147,8 @@ impl Descriptors {
         let filters = Filters::new(&device);
         let info = adapter.get_info();
         let backend = info.backend;
+        let (pipeline_cache, pipeline_cache_path) =
+            load_disk_pipeline_cache(&device, &info, cache_dir);
         // Turu: `RUFFLE_NO_BASE_VERTEX=1` forces the per-shape-slice path; on PowerVR OpenGL ES
         // `base_vertex` defaults off unless `RUFFLE_BASE_VERTEX=1` overrides it.
         let force_off = std::env::var_os("RUFFLE_NO_BASE_VERTEX").is_some();
@@ -164,7 +182,39 @@ impl Descriptors {
             shaders,
             pipelines: Default::default(),
             filters,
+            pipeline_cache,
+            pipeline_cache_path,
             warm_up_started: AtomicBool::new(false),
+        }
+    }
+
+    /// Persists compiled Vulkan pipeline cache bytes to disk if a cache directory was configured.
+    pub fn save_pipeline_cache(&self) {
+        let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) else {
+            return;
+        };
+        let Some(bytes) = cache.get_data() else {
+            return;
+        };
+        const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > MAX_CACHE_BYTES {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, path).is_ok() {
+                tracing::info!(
+                    target: "ruffle_aqw_perf",
+                    "Saved {} KB of compiled pipelines to {}",
+                    bytes.len() / 1024,
+                    path.display()
+                );
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -339,7 +389,7 @@ impl Descriptors {
                             alpha_to_coverage_enabled: false,
                         },
                         multiview_mask: None,
-                        cache: None,
+                        cache: self.pipeline_cache.as_ref(),
                     })
             })
             .clone()
@@ -362,10 +412,60 @@ impl Descriptors {
                 format,
                 msaa_sample_count,
                 &self.bind_layouts,
+                self.pipeline_cache.as_ref(),
             ))
         })
         .clone()
     }
+}
+
+fn load_disk_pipeline_cache(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    cache_dir: Option<&Path>,
+) -> (Option<wgpu::PipelineCache>, Option<PathBuf>) {
+    let Some(dir) = cache_dir else {
+        return (None, None);
+    };
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return (None, None);
+    }
+
+    let mut hasher = fnv::FnvHasher::default();
+    info.vendor.hash(&mut hasher);
+    info.device.hash(&mut hasher);
+    info.name.hash(&mut hasher);
+    info.driver.hash(&mut hasher);
+    info.driver_info.hash(&mut hasher);
+    (info.backend as u8).hash(&mut hasher);
+    let key = hasher.finish();
+    let path = dir.join(format!("wgpu_pipeline_cache_{key:016x}.bin"));
+
+    const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+    let initial_data = std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_CACHE_BYTES)
+        .and_then(|_| std::fs::read(&path).ok());
+
+    if let Some(ref bytes) = initial_data {
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "Loaded {} KB of cached pipelines from {}",
+            bytes.len() / 1024,
+            path.display()
+        );
+    }
+
+    // SAFETY: `data` comes strictly from a previous `PipelineCache::get_data()` call for this
+    // adapter/driver key, and `fallback: true` guarantees safe fallback on driver mismatch.
+    let cache = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("ruffle_wgpu_pipeline_cache"),
+            data: initial_data.as_deref(),
+            fallback: true,
+        })
+    };
+    (Some(cache), Some(path))
 }
 
 pub struct Quad {

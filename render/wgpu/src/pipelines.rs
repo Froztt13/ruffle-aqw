@@ -117,6 +117,7 @@ impl Pipelines {
                 BlendState::REPLACE,
                 0,
                 PrimitiveTopology::TriangleList,
+                descriptors.pipeline_cache.as_ref(),
             )
         })
     }
@@ -127,6 +128,7 @@ impl Pipelines {
         format: wgpu::TextureFormat,
         msaa_sample_count: u32,
         bind_layouts: &BindLayouts,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let colort_bindings = vec![Some(&bind_layouts.globals), Some(&bind_layouts.transforms)];
 
@@ -141,6 +143,7 @@ impl Pipelines {
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             0,
             PrimitiveTopology::TriangleList,
+            pipeline_cache,
         );
 
         let lines_pipelines = create_shape_pipeline(
@@ -154,6 +157,7 @@ impl Pipelines {
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             0,
             PrimitiveTopology::LineStrip,
+            pipeline_cache,
         );
 
         let gradient_bindings = vec![
@@ -173,6 +177,7 @@ impl Pipelines {
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             0,
             PrimitiveTopology::TriangleList,
+            pipeline_cache,
         );
 
         let complex_blend_bindings =
@@ -190,6 +195,7 @@ impl Pipelines {
                 BlendState::REPLACE,
                 0,
                 PrimitiveTopology::TriangleList,
+                pipeline_cache,
             )
         };
 
@@ -211,6 +217,7 @@ impl Pipelines {
                 blend.blend_state(),
                 0,
                 PrimitiveTopology::TriangleList,
+                pipeline_cache,
             )
         });
 
@@ -238,6 +245,7 @@ impl Pipelines {
             msaa_sample_count,
             &[("late_saturate", 1.0)],
             PrimitiveTopology::TriangleList,
+            pipeline_cache,
         ));
 
         let bitmap_opaque_dummy_depth = device.create_render_pipeline(&create_pipeline_descriptor(
@@ -266,6 +274,7 @@ impl Pipelines {
             msaa_sample_count,
             &[],
             PrimitiveTopology::TriangleList,
+            pipeline_cache,
         ));
 
         let alpha_mask_bindings = vec![
@@ -285,6 +294,7 @@ impl Pipelines {
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             0,
             PrimitiveTopology::TriangleList,
+            pipeline_cache,
         );
 
         Self {
@@ -315,6 +325,7 @@ fn create_pipeline_descriptor<'a>(
     msaa_sample_count: u32,
     fragment_constants: &'a [(&str, f64)],
     primitive_topology: PrimitiveTopology,
+    pipeline_cache: Option<&'a wgpu::PipelineCache>,
 ) -> wgpu::RenderPipelineDescriptor<'a> {
     wgpu::RenderPipelineDescriptor {
         label,
@@ -356,7 +367,7 @@ fn create_pipeline_descriptor<'a>(
             alpha_to_coverage_enabled: false,
         },
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache,
     }
 }
 
@@ -372,6 +383,7 @@ fn create_shape_pipeline(
     blend: BlendState,
     immediate_size: u32,
     primitive_topology: PrimitiveTopology,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> ShapePipeline {
     let pipeline_layout_label = create_debug_label!("{} shape pipeline layout", name);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -407,6 +419,7 @@ fn create_shape_pipeline(
             msaa_sample_count,
             &[],
             primitive_topology,
+            pipeline_cache,
         ))
     };
 
@@ -426,6 +439,7 @@ fn create_shape_pipeline(
             msaa_sample_count,
             &[],
             primitive_topology,
+            pipeline_cache,
         )),
         |mask_state| match mask_state {
             MaskState::NoMask => mask_render_state(

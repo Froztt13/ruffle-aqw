@@ -166,7 +166,7 @@ impl DisplacementMapFilter {
                         compilation_options: Default::default(),
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: descriptors.pipeline_cache.as_ref(),
                 })
         })
     }

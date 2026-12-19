@@ -2180,6 +2180,7 @@ async fn request_device(
     let optional_features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | wgpu::Features::TEXTURE_COMPRESSION_BC
         | wgpu::Features::FLOAT32_FILTERABLE
+        | wgpu::Features::PIPELINE_CACHE
         | GpuProfiler::ALL_WGPU_TIMER_FEATURES;
 
     features |= optional_features & adapter.features();
