@@ -290,6 +290,12 @@ pub mod early_scripts {
         *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_EARLY_SCRIPTS").is_some())
     }
 
+    /// Whether `early_scripts::run` is currently walking the stage outside a regular frame.
+    #[inline]
+    pub fn is_running() -> bool {
+        RUNNING.get()
+    }
+
     /// A display object was given a parent, or a clip a script for the frame it is on. In
     /// the first two phases of a frame the frame's script phase is still to come and walks
     /// the whole stage. After that it may not come by any more: a script that makes clips

@@ -2020,6 +2020,13 @@ impl<'gc> MovieClip<'gc> {
             .for_each(|goto| run_goto_command(self, context, goto));
 
         if !is_implicit {
+            // AQW build: SWFv9 gotos defer `construct_frame` to the next frame
+            // (`run_inner_goto_frame` returns early). Mark the clip so `early_scripts`
+            // does not run the target frame's script before its children are constructed.
+            if self.swf_version() <= 9 && self.movie().is_action_script_3() {
+                self.0
+                    .set_flag(MovieClipFlags::AWAITING_DEFERRED_CONSTRUCT, true);
+            }
             // On AVM2, all explicit gotos act the same way as a normal new frame,
             // save for the lack of an enterFrame event. Since this must happen
             // before AS3 continues execution, this is effectively a "recursive
@@ -2281,6 +2288,7 @@ impl<'gc> MovieClip<'gc> {
             || data.contains_flag(MovieClipFlags::LOOP_QUEUED)
             || data.contains_flag(MovieClipFlags::EXECUTING_AVM2_FRAME_SCRIPT)
             || data.contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME)
+            || data.contains_flag(MovieClipFlags::AWAITING_DEFERRED_CONSTRUCT)
             || self.is_executing_avm2_frame_script()
             || data.queued_goto.get().is_some()
             || self.frames_loaded() < self.header_frames() as i32
@@ -2648,6 +2656,17 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn run_local_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        // AQW build: an SWFv9 goto between frames defers `construct_frame` to the next
+        // frame. Wait for that construction pass before running the target frame's script
+        // so it does not see null/unconstructed children (e.g. Flash component `__setProp`).
+        if crate::frame_lifecycle::early_scripts::is_running()
+            && self
+                .0
+                .contains_flag(MovieClipFlags::AWAITING_DEFERRED_CONSTRUCT)
+        {
+            return;
+        }
+
         let avm2_object = self.0.object2.get();
 
         if let Some(avm2_object) = avm2_object
@@ -2883,6 +2902,8 @@ impl<'gc> MovieClip<'gc> {
                 settle::work();
             }
             self.0.unset_loop_queued();
+            self.0
+                .set_flag(MovieClipFlags::AWAITING_DEFERRED_CONSTRUCT, false);
 
             if needs_construction {
                 self.construct_as_avm2_object(context);
@@ -5479,7 +5500,7 @@ pub enum QueuedTagAction {
 bitflags! {
     /// Boolean state flags used by `MovieClip`.
     #[derive(Clone, Copy)]
-    struct MovieClipFlags: u8 {
+    struct MovieClipFlags: u16 {
         /// Whether this `MovieClip` has run its initial frame.
         const INITIALIZED             = 1 << 0;
 
@@ -5510,6 +5531,10 @@ bitflags! {
 
         /// Whether the AVM2 constructor of this `MovieClip` threw an error.
         const AVM2_CONSTRUCTOR_FAILED = 1 << 7;
+
+        /// AQW build: set on an explicit SWFv9 AVM2 goto whose `construct_frame` is
+        /// deferred to the next frame so `early_scripts` waits for child construction.
+        const AWAITING_DEFERRED_CONSTRUCT = 1 << 8;
     }
 }
 
