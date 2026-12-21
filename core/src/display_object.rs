@@ -110,6 +110,10 @@ pub struct BitmapCache {
     /// The offset used to draw the final bitmap (i.e. if a filter increases the size)
     draw_offset: Point<i32>,
 
+    /// AQW build: exact top-left offset in Twips used when `bitmap` was last rasterized,
+    /// enabling direct rotation of the cached texture on in-between frames under budget pressure.
+    cached_offset: Point<Twips>,
+
     /// The current contents of the cache, if any. Values are post-filters.
     bitmap: Option<BitmapInfo>,
 
@@ -1110,6 +1114,9 @@ impl<'gc> DisplayObjectBase<'gc> {
         replay::mark_dirty(self);
         let changed = self.visible() != value;
         self.set_flag(DisplayObjectFlags::VISIBLE, value);
+        if value && changed {
+            self.interp.hold_until_next_frame();
+        }
         changed
     }
 
@@ -1368,6 +1375,9 @@ struct DrawCacheInfo {
     dirty: bool,
     /// AQW build: `bitmap` was made for this draw (see `deferred_shapes`).
     fresh: bool,
+    /// AQW build: when `Some`, reuses the existing cached bitmap rotated directly to the
+    /// interpolated angle instead of re-rasterizing the offscreen cache on an in-between draw.
+    turned_matrix: Option<Matrix>,
     base_transform: Transform,
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
@@ -1379,6 +1389,13 @@ pub fn render_base<'gc>(
     context: &mut RenderContext<'_, 'gc>,
     options: RenderOptions,
 ) {
+    // AQW build: hold back objects newly added or shown by event handlers between SWF frames
+    // during interpolated in-between pictures until the next SWF frame runs its scripts.
+    if options.apply_transform && this.base().interp.is_held() {
+        replay::mark_dirty(&this.base());
+        return;
+    }
+
     // AQW build: lean render (see `replay::lean_render`).
     let lean = context.recorder.as_deref().is_some_and(|r| r.is_lean());
 
@@ -1542,9 +1559,30 @@ pub fn render_base<'gc>(
                             graphic::deferred_shapes::take_cache_pending(&bitmap.handle)
                         });
                         let had_bitmap = cache.bitmap.is_some();
-                        let dirty = contents_moving
-                            || shapes_pending
-                            || cache.is_dirty(&base_transform.matrix, width, height);
+                        let turned_matrix = if interp::is_in_between_draw()
+                            && !interp::turning_cache_redraw_allowed()
+                            && had_bitmap
+                            && !contents_moving
+                            && !shapes_pending
+                        {
+                            interp::turning_cache_matrix(
+                                cache.matrix_a,
+                                cache.matrix_b,
+                                cache.matrix_c,
+                                cache.matrix_d,
+                                cache.cached_offset,
+                                &base_transform.matrix,
+                            )
+                        } else {
+                            None
+                        };
+                        let dirty = if turned_matrix.is_some() {
+                            false
+                        } else {
+                            contents_moving
+                                || shapes_pending
+                                || cache.is_dirty(&base_transform.matrix, width, height)
+                        };
                         if cache.auto_blend && swf_frame != cache.auto_last_frame {
                             cache.auto_last_frame = swf_frame;
                             if dirty {
@@ -1581,12 +1619,19 @@ pub fn render_base<'gc>(
                                 draw_offset,
                                 swf_version,
                             );
+                            cache.cached_offset = Point::new(
+                                bounds.x_min - base_transform.matrix.tx
+                                    + Twips::from_pixels_i32(draw_offset.x),
+                                bounds.y_min - base_transform.matrix.ty
+                                    + Twips::from_pixels_i32(draw_offset.y),
+                            );
                             if cache.auto_blend && cache.bitmap.is_none() {
                                 drop_auto_with_cooldown = true;
                                 cache_info = None;
                             } else {
                                 cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                                     fresh: before.as_ref() != Some(&bitmap.handle),
+                                    turned_matrix: None,
                                     bitmap,
                                     dirty: true,
                                     base_transform,
@@ -1600,6 +1645,7 @@ pub fn render_base<'gc>(
                                 bitmap,
                                 dirty: false,
                                 fresh: false,
+                                turned_matrix,
                                 base_transform,
                                 bounds,
                                 draw_offset,
@@ -1698,26 +1744,35 @@ pub fn render_base<'gc>(
             });
         }
 
-        // When rendering it back, ensure we're only keeping the translation - scale/rotation is within the image already
+        // When rendering it back, ensure we're only keeping the translation - scale/rotation is
+        // within the image already (unless reusing a turned cache directly on an in-between draw).
         apply_standard_mask_and_scroll(
             this,
             context,
             |context| {
                 let region = cache_info.bitmap.full_region();
-                context.commands.render_bitmap(
-                    cache_info.bitmap.handle,
-                    Transform {
-                        matrix: Matrix {
+                let (matrix, snapping) = if let Some(turned) = cache_info.turned_matrix {
+                    (turned, PixelSnapping::Never)
+                } else {
+                    (
+                        Matrix {
                             tx: context.transform_stack.transform().matrix.tx + offset_x,
                             ty: context.transform_stack.transform().matrix.ty + offset_y,
                             ..Default::default()
                         },
+                        PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
+                    )
+                };
+                context.commands.render_bitmap(
+                    cache_info.bitmap.handle,
+                    Transform {
+                        matrix,
                         color_transform: cache_info.base_transform.color_transform,
                         perspective_projection: cache_info.base_transform.perspective_projection,
                         tz: cache_info.base_transform.tz,
                     },
                     true,
-                    PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
+                    snapping,
                     region,
                 )
             },
@@ -2740,6 +2795,9 @@ pub trait TDisplayObject<'gc>:
             crate::frame_lifecycle::early_scripts::changed(*context.frame_phase);
         }
         let had_parent = self.parent().is_some();
+        if !had_parent && parent.is_some() {
+            self.base().interp.hold_until_next_frame();
+        }
         let write = Gc::write(context.gc(), self.base());
         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
         let parent_removed = had_parent && parent.is_none();

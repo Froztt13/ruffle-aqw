@@ -15,7 +15,7 @@ use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use swf::{Color, ColorTransform, Fixed8, Fixed16, Twips};
+use swf::{Color, ColorTransform, Fixed8, Fixed16, Point, Twips};
 use web_time::Instant;
 
 /// Moves longer than this (in the parent's pixels) within one frame are jumps, not motion.
@@ -25,10 +25,16 @@ const JUMP_PX: f64 = 100.0;
 const MAX_TURN: f32 = 2.1;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether rotating `cacheAsBitmap` objects should re-render their offscreen texture on
+/// in-between pictures (`true` when frame budget has headroom, `false` when tight so cached
+/// textures rotate directly without re-rasterizing).
+static TURNING_CACHE_REDRAW: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
     /// SWF frames run so far (see `new_frame`).
     static FRAME: Cell<u64> = const { Cell::new(1) };
+    /// True while inside `Player::run_frame` (between `new_frame` and `frame_finished`).
+    static IN_FRAME: Cell<bool> = const { Cell::new(false) };
     /// When the current SWF frame finished running (its picture became ready).
     static FRAME_FINISHED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// While the screen is drawn with interpolation: how far it is from the previous SWF frame
@@ -46,15 +52,39 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Controls whether rotating `cacheAsBitmap` objects re-render on in-between frames (`true`)
+/// or rotate their cached bitmap texture directly (`false`) when frame budget is tight.
+pub fn set_turning_cache_redraw(allow: bool) {
+    TURNING_CACHE_REDRAW.store(allow, Ordering::Relaxed);
+}
+
+pub fn turning_cache_redraw_allowed() -> bool {
+    TURNING_CACHE_REDRAW.load(Ordering::Relaxed)
+}
+
 /// Called when a SWF frame starts running.
 pub fn new_frame() {
+    IN_FRAME.with(|f| f.set(true));
     FRAME.with(|f| f.set(f.get() + 1));
 }
 
 /// Called when a SWF frame finished running. Blending is timed from here, so how long the
 /// frame's scripts took doesn't make the motion skip ahead.
 pub fn frame_finished() {
+    IN_FRAME.with(|f| f.set(false));
     FRAME_FINISHED.with(|f| f.set(Some(Instant::now())));
+}
+
+/// True when Frame Interpolation is enabled and execution is currently outside `Player::run_frame`
+/// (e.g. an input, timer, or network handler running between SWF frames).
+pub fn between_frames() -> bool {
+    enabled() && !IN_FRAME.with(Cell::get)
+}
+
+/// True while drawing an actual interpolated in-between picture (`0.0 <= t < 1.0`), as opposed
+/// to a settled/paused frame (`t == 1.0`) or non-interpolated draw.
+pub fn is_in_between_draw() -> bool {
+    BLEND.with(Cell::get).is_some_and(|t| t < 0.999)
 }
 
 /// The number of the current SWF frame.
@@ -134,6 +164,9 @@ struct State {
     /// many frames lay between the last two changes (0: not known, or it turned round then).
     ratio_span: u8,
     ratio_gap: u8,
+    /// When non-zero, objects added or made visible by an event handler between SWF frames are
+    /// held back during in-between draws until `frame() >= hold_until_frame`.
+    hold_until_frame: u64,
 }
 
 /// A tween moved on by a script every few frames, up to this long apart, is drawn moving
@@ -299,6 +332,44 @@ impl Clone for Tracker {
 }
 
 impl Tracker {
+    /// Marks this object as added or shown by an event handler between SWF frames, holding it
+    /// back during in-between draws until the next SWF frame runs its scripts.
+    pub fn hold_until_next_frame(&self) {
+        if !between_frames() {
+            return;
+        }
+        let target = frame() + 1;
+        let mut state = self.0.take().unwrap_or_else(|| {
+            Box::new(State {
+                frame: 0,
+                seen: (Matrix::IDENTITY, ColorTransform::IDENTITY, 0),
+                previous: None,
+                seen_filters: None,
+                previous_filters: None,
+                ratio_from: 0,
+                ratio_changed: 0,
+                ratio_span: 1,
+                ratio_gap: 0,
+                hold_until_frame: target,
+            })
+        });
+        state.hold_until_frame = target;
+        self.0.set(Some(state));
+    }
+
+    /// Returns `true` when this object should be held back on the current in-between picture.
+    pub fn is_held(&self) -> bool {
+        if !is_in_between_draw() {
+            return false;
+        }
+        let Some(state) = self.0.take() else {
+            return false;
+        };
+        let held = state.hold_until_frame > frame();
+        self.0.set(Some(state));
+        held
+    }
+
     /// Records `transform` and `ratio` (the object's real ones) and blends the transform with
     /// the previous frame's, while the screen is drawn with interpolation. Returns the previous
     /// frame's matrix and color transform it was blended from, if any (see `replay`).
@@ -319,6 +390,7 @@ impl Tracker {
                 ratio_changed: 0,
                 ratio_span: 1,
                 ratio_gap: 0,
+                hold_until_frame: 0,
             })
         });
         let previous = state.previous_at(frame);
@@ -750,6 +822,66 @@ fn blend_color(from: &ColorTransform, to: &ColorTransform, t: f32) -> ColorTrans
     }
 }
 
+/// Computes a stage-space transform that rotates an existing `cacheAsBitmap` texture directly
+/// when its linear transform only underwent a pure in-plane rotation between SWF frames.
+///
+/// If the cached bitmap was rasterized with linear matrix `M_c` and top-left offset `off_c`,
+/// then `p_tex = M_c * p_local - off_c`. Multiplying by `R = M_cur * M_c^-1` and translating by
+/// `cur.t + R * off_c` reproduces `M_cur * p_local + cur.t` without re-rendering the cache.
+/// Returns `None` if the change includes non-trivial scaling, shearing, reflection, or no rotation.
+pub fn turning_cache_matrix(
+    cached_a: f32,
+    cached_b: f32,
+    cached_c: f32,
+    cached_d: f32,
+    cached_offset: Point<Twips>,
+    current: &Matrix,
+) -> Option<Matrix> {
+    let det = cached_a * cached_d - cached_b * cached_c;
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let ia = cached_d * inv_det;
+    let ib = -cached_b * inv_det;
+    let ic = -cached_c * inv_det;
+    let id = cached_a * inv_det;
+
+    let ra = current.a * ia + current.c * ib;
+    let rb = current.b * ia + current.d * ib;
+    let rc = current.a * ic + current.c * id;
+    let rd = current.b * ic + current.d * id;
+
+    // Must be a pure rotation (orthonormal, det ≈ +1) and actually rotated.
+    let len0_sq = ra * ra + rb * rb;
+    let len1_sq = rc * rc + rd * rd;
+    let dot = ra * rc + rb * rd;
+    let r_det = ra * rd - rb * rc;
+    if (len0_sq - 1.0).abs() > 0.04
+        || (len1_sq - 1.0).abs() > 0.04
+        || dot.abs() > 0.04
+        || r_det < 0.94
+    {
+        return None;
+    }
+    if (ra - 1.0).abs() <= 1e-4 && rb.abs() <= 1e-4 {
+        return None;
+    }
+
+    let ox = cached_offset.x.get() as f32;
+    let oy = cached_offset.y.get() as f32;
+    let tx = current.tx + Twips::new((ra * ox + rc * oy).round() as i32);
+    let ty = current.ty + Twips::new((rb * ox + rd * oy).round() as i32);
+    Some(Matrix {
+        a: ra,
+        b: rb,
+        c: rc,
+        d: rd,
+        tx,
+        ty,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     /// Lean render: an object that stands still isn't visited by the walks that draw it from
@@ -1137,5 +1269,106 @@ mod tests {
         assert_eq!(held_ratio(1000, 3235, 1.0, 3), TweenRatio::Real(3235));
         assert_eq!(held_ratio(1000, 3235, 1.7, 3), TweenRatio::Real(3235));
         assert_eq!(held_ratio(65000, 300, 0.5, 3), TweenRatio::Real(300));
+    }
+
+    #[test]
+    fn handler_objects_are_held_only_during_in_between_draws() {
+        let was_enabled = enabled();
+        set_enabled(true);
+        new_frame();
+        frame_finished();
+        assert!(between_frames());
+
+        let tracker = Tracker::default();
+        tracker.hold_until_next_frame();
+
+        // Mid-frame in-between picture (t = 0.5): held back.
+        BLEND.with(|b| b.set(Some(0.5)));
+        assert!(tracker.is_held());
+
+        // Settled / paused picture (t = 1.0): never held back.
+        BLEND.with(|b| b.set(Some(1.0)));
+        assert!(!tracker.is_held());
+
+        // Next SWF frame starts: no longer held back even at t = 0.25.
+        new_frame();
+        frame_finished();
+        BLEND.with(|b| b.set(Some(0.25)));
+        assert!(!tracker.is_held());
+
+        BLEND.with(|b| b.set(None));
+        set_enabled(was_enabled);
+    }
+
+    #[test]
+    fn turning_cache_matrix_preserves_exact_stage_coordinates() {
+        let angle0 = 0.3_f32;
+        let angle1 = 0.7_f32;
+        let scale = 1.5_f32;
+        let m_cached = Matrix {
+            a: angle0.cos() * scale,
+            b: angle0.sin() * scale,
+            c: -angle0.sin() * scale,
+            d: angle0.cos() * scale,
+            tx: Twips::from_pixels(120.0),
+            ty: Twips::from_pixels(80.0),
+        };
+        let m_current = Matrix {
+            a: angle1.cos() * scale,
+            b: angle1.sin() * scale,
+            c: -angle1.sin() * scale,
+            d: angle1.cos() * scale,
+            tx: Twips::from_pixels(135.0),
+            ty: Twips::from_pixels(92.0),
+        };
+        let cached_offset = Point::new(Twips::from_pixels(-24.0), Twips::from_pixels(-18.0));
+
+        let turned = turning_cache_matrix(
+            m_cached.a,
+            m_cached.b,
+            m_cached.c,
+            m_cached.d,
+            cached_offset,
+            &m_current,
+        )
+        .expect("pure rotation should produce turning cache matrix");
+
+        // Any local point mapped into the cached texture and then drawn with `turned` must
+        // land at the exact same stage point as `m_current * p_local`.
+        let p_local = Point::new(Twips::from_pixels(31.0), Twips::from_pixels(-17.0));
+        let p_tex = Point::new(
+            Twips::new(
+                (m_cached.a * p_local.x.get() as f32 + m_cached.c * p_local.y.get() as f32).round()
+                    as i32,
+            ) - cached_offset.x,
+            Twips::new(
+                (m_cached.b * p_local.x.get() as f32 + m_cached.d * p_local.y.get() as f32).round()
+                    as i32,
+            ) - cached_offset.y,
+        );
+        let actual = turned * p_tex;
+        let expected = m_current * p_local;
+        assert!((actual.x.get() - expected.x.get()).abs() <= 2);
+        assert!((actual.y.get() - expected.y.get()).abs() <= 2);
+
+        // Scaling change must be rejected so the cache re-renders sharply.
+        let m_scaled = Matrix {
+            a: m_current.a * 1.2,
+            b: m_current.b * 1.2,
+            c: m_current.c * 1.2,
+            d: m_current.d * 1.2,
+            ..m_current
+        };
+        assert!(
+            turning_cache_matrix(
+                m_cached.a,
+                m_cached.b,
+                m_cached.c,
+                m_cached.d,
+                cached_offset,
+                &m_scaled,
+            )
+            .is_none()
+        );
     }
 }
