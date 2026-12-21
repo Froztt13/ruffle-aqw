@@ -11,13 +11,15 @@ use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
+use crate::context::UpdateContext;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::{Write, unlock};
+use gc_arena::collect::Trace;
 use gc_arena::lock::{OnceLock, RefLock};
-use gc_arena::{Collect, Gc, Mutation};
+use gc_arena::{Collect, Finalization, Gc, GcWeak};
 use std::borrow::Cow;
-use std::cell::RefMut;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use swf::avm2::types::{
@@ -99,14 +101,76 @@ impl<'gc> ParamConfig<'gc> {
 #[collect(no_drop)]
 pub struct Method<'gc>(Gc<'gc, MethodData<'gc>>);
 
-#[derive(Collect)]
+/// Weak reference to a [`Method`], tracked by `Avm2` for ephemeron cleanup of `bound_methods`.
+#[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
-struct MethodData<'gc> {
+pub struct MethodWeak<'gc>(pub GcWeak<'gc, MethodData<'gc>>);
+
+/// Finds whether a traced value holds any `Gc` allocation (e.g. `Object` or dynamic `AvmString`).
+struct HasGc(bool);
+
+impl<'gc> Trace<'gc> for HasGc {
+    fn trace_gc(&mut self, _gc: Gc<'gc, ()>) {
+        self.0 = true;
+    }
+
+    fn trace_gc_weak(&mut self, _gc: GcWeak<'gc, ()>) {}
+}
+
+/// Finds whether any `Gc` traced through a key is dead (unmarked) after marking.
+struct DeadCheck<'a, 'gc> {
+    fc: &'a Finalization<'gc>,
+    dead: bool,
+}
+
+impl<'gc> Trace<'gc> for DeadCheck<'_, 'gc> {
+    fn trace_gc(&mut self, gc: Gc<'gc, ()>) {
+        self.dead |= Gc::is_dead(self.fc, gc);
+    }
+
+    fn trace_gc_weak(&mut self, _gc: GcWeak<'gc, ()>) {}
+}
+
+/// Marks every unmarked `Gc` traced through a value as reachable again.
+struct Revive<'a, 'gc> {
+    fc: &'a Finalization<'gc>,
+    revived: bool,
+}
+
+impl<'gc> Trace<'gc> for Revive<'_, 'gc> {
+    fn trace_gc(&mut self, gc: Gc<'gc, ()>) {
+        if Gc::is_dead(self.fc, gc) {
+            Gc::resurrect(self.fc, gc);
+            self.revived = true;
+        }
+    }
+
+    fn trace_gc_weak(&mut self, _gc: GcWeak<'gc, ()>) {}
+}
+
+fn is_weak_key<'gc>(key: &ValueKey<'gc>) -> bool {
+    match key.0 {
+        Value::Object(_) => true,
+        Value::String(s) => {
+            let mut has = HasGc(false);
+            s.trace(&mut has);
+            has.0
+        }
+        _ => false,
+    }
+}
+
+fn key_is_dead<'gc>(fc: &Finalization<'gc>, key: &ValueKey<'gc>) -> bool {
+    let mut check = DeadCheck { fc, dead: false };
+    key.trace(&mut check);
+    check.dead
+}
+
+pub struct MethodData<'gc> {
     /// The translation unit this function was defined in.
     txunit: TranslationUnit<'gc>,
 
     /// The underlying ABC file of the above translation unit.
-    #[collect(require_static)]
     abc: Rc<AbcFile>,
 
     /// The ABC method this function uses.
@@ -132,8 +196,13 @@ struct MethodData<'gc> {
 
     /// Bound methods associated with this `Method`.
     ///
-    /// TODO: This should be a weak map
+    /// GC-managed keys (`Object` and dynamic `AvmString`) are treated as ephemerons: they are
+    /// not traced during normal marking, and are revived (if the receiver key is live) or
+    /// removed (if the receiver key is dead) during `Player::finalize_marked` before sweeping.
     bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
+
+    /// Whether this `Method` is currently registered in `Avm2::bound_method_caches`.
+    registered_bound_cache: Cell<bool>,
 
     /// Whether or not this method was declared as a free-standing function.
     ///
@@ -146,6 +215,27 @@ struct MethodData<'gc> {
     /// This is true when the method is a free-standing function and none of the
     /// declared arguments have a type or a default value.
     is_unchecked: bool,
+}
+
+// SAFETY: Every GC field of `MethodData` is traced here, except GC-managed entries in
+// `bound_methods`, which are finalized as ephemerons (revived when their key is live, or removed
+// before sweeping when their key is dead) by `Method::finalize_bound_methods` inside
+// `Player::finalize_marked`. Non-GC primitive keys are traced strongly.
+unsafe impl<'gc> Collect<'gc> for MethodData<'gc> {
+    fn trace<T: Trace<'gc>>(&self, cc: &mut T) {
+        cc.trace(&self.txunit);
+        cc.trace(&self.method_kind);
+        cc.trace(&self.signature);
+        cc.trace(&self.return_type);
+        cc.trace(&self.resolved_info);
+        cc.trace(&self.association);
+        for (key, func) in self.bound_methods.borrow().iter() {
+            if !is_weak_key(key) {
+                cc.trace(key);
+                cc.trace(func);
+            }
+        }
+    }
 }
 
 impl PartialEq for Method<'_> {
@@ -239,6 +329,7 @@ impl<'gc> Method<'gc> {
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
                 bound_methods: RefLock::new(HashMap::new()),
+                registered_bound_cache: Cell::new(false),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -464,11 +555,89 @@ impl<'gc> Method<'gc> {
         }
     }
 
-    pub fn bound_methods(
-        &self,
-        mc: &Mutation<'gc>,
-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
+    pub fn downgrade(self) -> MethodWeak<'gc> {
+        MethodWeak(Gc::downgrade(self.0))
+    }
+
+    pub fn from_weak(weak: MethodWeak<'gc>, fc: &Finalization<'gc>) -> Option<Self> {
+        if weak.0.is_dead(fc) {
+            None
+        } else {
+            weak.0.upgrade(fc).map(Self)
+        }
+    }
+
+    /// Returns the cached bound `FunctionObject` for `receiver`, or creates and caches one.
+    /// GC-managed receivers are held as ephemerons so they are collected once unreferenced.
+    pub fn get_or_init_bound_method(
+        self,
+        context: &mut UpdateContext<'gc>,
+        receiver: Value<'gc>,
+        make: impl FnOnce(&mut UpdateContext<'gc>) -> FunctionObject<'gc>,
+    ) -> FunctionObject<'gc> {
+        let key = ValueKey(receiver);
+        if let Some(&existing) = self.0.bound_methods.borrow().get(&key) {
+            return existing;
+        }
+        let func = make(context);
+        let weak_key = is_weak_key(&key);
+        let inserted = *unlock!(Gc::write(context.gc(), self.0), MethodData, bound_methods)
+            .borrow_mut()
+            .entry(key)
+            .or_insert(func);
+        if weak_key && !self.0.registered_bound_cache.replace(true) {
+            context.avm2.register_bound_method_cache(self);
+        }
+        inserted
+    }
+
+    /// Ephemeron step for `bound_methods`, run once marking is complete.
+    ///
+    /// Keeps each bound `FunctionObject` alive while its receiver key is reachable (so weak
+    /// event listeners bound to live receivers continue firing), and removes entries whose
+    /// receiver key is dead once `remove_dead` is true so dead receivers (and their bound
+    /// closures, display subtrees, and GPU caches) are collected.
+    pub fn finalize_bound_methods(self, fc: &Finalization<'gc>, remove_dead: bool) -> bool {
+        let mut revived = false;
+        let mut has_dead = false;
+        for (key, func) in self.0.bound_methods.borrow().iter() {
+            if !is_weak_key(key) {
+                continue;
+            }
+            if key_is_dead(fc, key) {
+                has_dead = true;
+            } else {
+                let mut revive = Revive { fc, revived: false };
+                func.trace(&mut revive);
+                revived |= revive.revived;
+            }
+        }
+        if remove_dead && !revived && has_dead {
+            // SAFETY: entries are only removed, no `Gc` pointer is adopted, so no write barrier
+            // is needed (and none may be set off while finalizing).
+            let mut map = unsafe { Gc::as_ref(self.0).bound_methods.as_ref_cell() }.borrow_mut();
+            map.retain(|key, _| !is_weak_key(key) || !key_is_dead(fc, key));
+            if map.capacity() > 64 && map.len() * 4 < map.capacity() {
+                let target = map.len().max(16);
+                map.shrink_to(target);
+            }
+        }
+        revived
+    }
+
+    /// Returns whether this method still holds any GC-keyed bound methods; clears its
+    /// registration flag when empty so it can be pruned from `Avm2::bound_method_caches`.
+    pub fn retain_bound_cache_registration(self) -> bool {
+        let has_weak = self
+            .0
+            .bound_methods
+            .borrow()
+            .keys()
+            .any(is_weak_key);
+        if !has_weak {
+            self.0.registered_bound_cache.set(false);
+        }
+        has_weak
     }
 
     pub fn is_function(self) -> bool {

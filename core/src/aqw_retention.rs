@@ -77,19 +77,27 @@ pub(crate) fn retention_paths<'gc, R: Collect<'gc>>(
 }
 
 /// AQW build: how many `Gc` values of each kind are strongly reachable (AS3 objects by class),
-/// to see what grows in long sessions. Walks the whole heap.
-pub(crate) fn census<'gc, R: Collect<'gc>>(root: &R) -> HashMap<String, u64> {
-    let mut seen: std::collections::HashSet<*const ()> = std::collections::HashSet::new();
-    let mut stack = Vec::new();
+/// plus shortest retention paths from `GcRoot` to one representative instance of each of the
+/// `top_paths` most common kinds. Single BFS over the strong heap graph.
+pub(crate) fn census_with_retention<'gc, R: Collect<'gc>>(
+    root: &R,
+    top_paths: usize,
+) -> (HashMap<String, u64>, Vec<(String, u64, Vec<String>)>) {
+    let root_marker: *const () = std::ptr::null();
+    let mut parent: HashMap<*const (), *const ()> = HashMap::new();
+    let mut queue = VecDeque::new();
     let mut edges = Vec::new();
     root.trace(&mut RawEdgeTracer(&mut StrongEdges(&mut edges)));
     for child in edges.drain(..) {
-        if seen.insert(child) {
-            stack.push(child);
+        if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(child) {
+            e.insert(root_marker);
+            queue.push_back(child);
         }
     }
     let mut counts: HashMap<String, u64> = HashMap::new();
-    while let Some(node) = stack.pop() {
+    // Keep the most recently discovered (deepest/newest) sample pointer per kind.
+    let mut sample: HashMap<String, *const ()> = HashMap::new();
+    while let Some(node) = queue.pop_front() {
         // SAFETY: every pointer here was reached through strong edges from the root, so it is
         // live, and no collection runs during this walk.
         let kind = unsafe { describe(node, None) };
@@ -97,13 +105,48 @@ pub(crate) fn census<'gc, R: Collect<'gc>>(root: &R) -> HashMap<String, u64> {
             .strip_prefix("ruffle_core::")
             .unwrap_or(&kind)
             .to_string();
-        *counts.entry(kind).or_default() += 1;
+        let count = counts.entry(kind.clone()).or_default();
+        *count += 1;
+        // Sample around the middle/late portion of allocations rather than a bootstrap singleton.
+        if *count <= 2 || (*count).is_power_of_two() {
+            sample.insert(kind, node);
+        }
         unsafe { visit_edges(node, &mut StrongEdges(&mut edges)) };
         for child in edges.drain(..) {
-            if seen.insert(child) {
-                stack.push(child);
+            if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(child) {
+                e.insert(node);
+                queue.push_back(child);
             }
         }
     }
-    counts
+
+    let mut ranked: Vec<(String, u64)> = counts.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.truncate(top_paths);
+
+    let mut paths = Vec::with_capacity(ranked.len());
+    for (kind, count) in ranked {
+        let Some(&target) = sample.get(&kind) else {
+            continue;
+        };
+        let mut chain = vec![target];
+        let mut node = target;
+        while let Some(&p) = parent.get(&node) {
+            if p.is_null() {
+                break;
+            }
+            chain.push(p);
+            node = p;
+        }
+        chain.reverse();
+        let mut lines = vec![format!("GcRoot ({} objects searched)", parent.len())];
+        for (i, &node) in chain.iter().enumerate() {
+            let next = chain.get(i + 1).copied();
+            // SAFETY: every node on the chain was strongly reachable from `root`.
+            lines.push(unsafe { describe(node, next) });
+        }
+        paths.push((kind, count, lines));
+    }
+
+    (counts, paths)
 }

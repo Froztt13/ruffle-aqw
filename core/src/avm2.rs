@@ -178,6 +178,10 @@ pub struct Avm2<'gc> {
     /// AQW build: every weak-keyed `Dictionary`, for the ephemeron step after marking.
     weak_dictionaries: Vec<object::DictionaryObjectWeak<'gc>>,
 
+    /// AQW build: every `Method` holding GC-keyed `bound_methods`, for ephemeron cleanup so
+    /// temporary receivers (such as timeline MovieClips with frame scripts) are not leaked.
+    bound_method_caches: Vec<method::MethodWeak<'gc>>,
+
     /// AQW build: every `LoaderInfo` and every loaded ABC block, weakly. While one is alive, the
     /// library of its movie stays in use (see `Library::finalize_movie_libraries`).
     loader_infos: Vec<object::LoaderInfoObjectWeak<'gc>>,
@@ -240,6 +244,7 @@ impl<'gc> Avm2<'gc> {
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
             weak_dictionaries: Vec::new(),
+            bound_method_caches: Vec::new(),
             loader_infos: Vec::new(),
             code_anchors: Vec::new(),
 
@@ -404,6 +409,13 @@ impl<'gc> Avm2<'gc> {
         self.weak_dictionaries.push(dictionary.downgrade());
     }
 
+    /// Tracks a `Method` whose `bound_methods` map holds GC-managed receiver keys for ephemeron
+    /// finalization.
+    pub fn register_bound_method_cache(&mut self, method: method::Method<'gc>) {
+        self.bound_method_caches.retain(|m| !m.0.is_dropped());
+        self.bound_method_caches.push(method.downgrade());
+    }
+
     /// AQW build: ephemeron step over all live weak-keyed dictionaries, run once marking is
     /// complete. Returns whether anything was revived (then marking must continue and this run
     /// again); otherwise unreachable-key entries have been removed.
@@ -445,10 +457,14 @@ impl<'gc> Avm2<'gc> {
         }
     }
 
-    /// AQW build: forgets anchors that are about to be collected.
+    /// AQW build: forgets anchors and ephemeron table registrations that are about to be collected.
     pub fn prune_movie_anchors(&mut self, fc: &gc_arena::Finalization<'gc>) {
         self.loader_infos.retain(|w| !w.0.is_dead(fc));
         self.code_anchors.retain(|a| !a.is_dead(fc));
+        self.weak_dictionaries.retain(|d| !d.0.is_dead(fc));
+        self.bound_method_caches.retain(|w| {
+            method::Method::from_weak(*w, fc).is_some_and(|m| m.retain_bound_cache_registration())
+        });
     }
 
     pub fn finalize_weak_dictionaries(
@@ -456,19 +472,30 @@ impl<'gc> Avm2<'gc> {
         fc: &gc_arena::Finalization<'gc>,
         allow_remove: bool,
     ) -> bool {
-        let live = || {
+        let live_dicts = || {
             self.weak_dictionaries
                 .iter()
                 .filter(|d| !d.0.is_dead(fc))
                 .filter_map(|d| d.0.upgrade(fc).map(object::DictionaryObject))
         };
+        let live_methods = || {
+            self.bound_method_caches
+                .iter()
+                .filter_map(|w| method::Method::from_weak(*w, fc))
+        };
         let mut revived = false;
-        for dictionary in live() {
+        for dictionary in live_dicts() {
             revived |= dictionary.finalize_weak_keys(fc, false);
         }
+        for method in live_methods() {
+            revived |= method.finalize_bound_methods(fc, false);
+        }
         if !revived && allow_remove {
-            for dictionary in live() {
+            for dictionary in live_dicts() {
                 dictionary.finalize_weak_keys(fc, true);
+            }
+            for method in live_methods() {
+                method.finalize_bound_methods(fc, true);
             }
         }
         revived

@@ -1072,14 +1072,19 @@ impl Player {
         metrics.adjust_debt(metrics.total_gc_count() as f64 * CYCLE_WORK_PER_GC / frames_per_cycle);
     }
 
+    /// Returns the number of live GC allocations currently held by this player's arena.
+    pub fn gc_object_count(&self) -> usize {
+        self.gc_arena.borrow().metrics().total_gc_count()
+    }
+
     /// AQW build: logs the `top` kinds of GC values there are most of (AS3 objects by class),
-    /// to find what grows in long sessions. Walks the whole heap, so it takes a moment.
+    /// plus shortest retention paths from `GcRoot` to the top growing kinds.
     pub fn log_heap_census(&mut self, top: usize) {
         let started = Instant::now();
-        let counts = self
+        let (counts, paths) = self
             .gc_arena
             .borrow()
-            .mutate(|_, root| crate::aqw_retention::census(root));
+            .mutate(|_, root| crate::aqw_retention::census_with_retention(root, 4));
         let total: u64 = counts.values().sum();
         let mut counts: Vec<(String, u64)> = counts.into_iter().collect();
         counts.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1089,6 +1094,15 @@ impl Player {
             "heap census: {total} reachable ({:.0} ms); most: {counts:?}",
             started.elapsed().as_secs_f64() * 1000.0
         );
+        for (kind, count, chain) in paths {
+            tracing::warn!(
+                target: "ruffle_aqw_perf",
+                "heap census retention for `{kind}` ({count} live):"
+            );
+            for (depth, line) in chain.iter().enumerate() {
+                tracing::warn!(target: "ruffle_aqw_perf", "  {depth:>3}: {line}");
+            }
+        }
     }
 
     /// AQW build: logs what keeps up to `max_targets` orphaned clips of AS3 class `class`

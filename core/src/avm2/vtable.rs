@@ -7,7 +7,7 @@ use crate::avm2::property::{Property, PropertyClass};
 use crate::avm2::property_map::{LayeredPropertyMap, PropertyMap};
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::traits::{Trait, TraitKind};
-use crate::avm2::value::{Value, ValueKey};
+use crate::avm2::value::Value;
 use crate::avm2::{Class, Multiname, Namespace, QName};
 use crate::context::UpdateContext;
 use crate::string::{AvmString, StringContext};
@@ -733,18 +733,17 @@ impl<'gc> VTable<'gc> {
     ) -> FunctionObject<'gc> {
         let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
 
-        let mut bound_methods = full_method.method.bound_methods(context.gc());
-        let entry = bound_methods.entry(ValueKey(receiver)).or_insert_with(|| {
-            FunctionObject::from_method(
-                context,
-                full_method.method,
-                full_method.scope(),
-                Some(receiver),
-                full_method.super_class_obj,
-            )
-        });
-
-        *entry
+        full_method
+            .method
+            .get_or_init_bound_method(context, receiver, |context| {
+                FunctionObject::from_method(
+                    context,
+                    full_method.method,
+                    full_method.scope(),
+                    Some(receiver),
+                    full_method.super_class_obj,
+                )
+            })
     }
 
     pub fn public_properties(
